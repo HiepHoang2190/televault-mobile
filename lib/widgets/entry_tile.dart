@@ -3,8 +3,51 @@ import 'package:provider/provider.dart';
 
 import '../models/vault_entry.dart';
 import '../providers/app_settings_provider.dart';
+import 'app_ui_components.dart';
 import 'drive_file_icon.dart';
 import 'vault_menu_items.dart';
+
+/// Compact Soft Primary badge indicating a `TVENC1` encrypted entry.
+class TvencLockBadge extends StatelessWidget {
+  const TvencLockBadge({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final brightness = theme.brightness;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: AppUiTokens.softPrimaryFill(cs, brightness),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(
+          color: AppUiTokens.softPrimaryBorder(cs, brightness),
+          width: 0.8,
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.lock_rounded, size: 11, color: cs.primary),
+            const SizedBox(width: 3),
+            Text(
+              'TVENC1',
+              style: theme.textTheme.labelSmall?.copyWith(
+                fontSize: 10,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 0.2,
+                color: cs.primary,
+                height: 1.2,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
 
 String formatSize(int bytes) {
   if (bytes < 1024) return '$bytes B';
@@ -29,13 +72,28 @@ class EntryTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final displayName = entry.displayName;
     return ListTile(
       leading: DriveFileIcon(
-        name: entry.name,
+        name: displayName,
         isDownloaded: entry.localPath != null,
         size: 28,
       ),
-      title: Text(entry.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+      title: Row(
+        children: [
+          Flexible(
+            child: Text(
+              displayName,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          if (entry.isEncrypted) ...[
+            const SizedBox(width: 6),
+            const TvencLockBadge(),
+          ],
+        ],
+      ),
       subtitle: Row(children: [
         Text(formatSize(entry.size)),
         const SizedBox(width: 8),

@@ -7,6 +7,7 @@ import '../providers/app_settings_provider.dart';
 import '../providers/drive_ui_provider.dart';
 import '../providers/session_provider.dart';
 import '../providers/vault_provider.dart';
+import '../services/offline_download_service.dart';
 import '../services/telegram/channel_service.dart';
 import '../services/transfer_service.dart';
 import '../settings/app_settings.dart';
@@ -163,6 +164,11 @@ final class _VaultMenuContent extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final AppSettingsProvider settings = context.watch<AppSettingsProvider>();
+    OfflineDownloadService? offlineService;
+    try {
+      offlineService = context.watch<OfflineDownloadService>();
+    } catch (_) {}
+    final int offlineCount = offlineService?.items.length ?? 0;
     final ThemeData theme = Theme.of(context);
     final ColorScheme cs = theme.colorScheme;
     final bool isDark = theme.brightness == Brightness.dark;
@@ -554,6 +560,21 @@ final class _VaultMenuContent extends StatelessWidget {
                           onTap: () {
                             onClose();
                             onOpenTransfers();
+                          },
+                        ),
+                        _MenuAction(
+                          id: 'downloads',
+                          label: s['nav_downloads']!,
+                          icon: Icons.offline_pin_outlined,
+                          selectedIcon: Icons.offline_pin_rounded,
+                          selected: ui.section == DriveSection.downloads &&
+                              !ui.isSearching,
+                          badgeCount: offlineCount,
+                          onTap: () {
+                            onClose();
+                            ui.clearSearch();
+                            ui.clearSelection();
+                            ui.setSection(DriveSection.downloads);
                           },
                         ),
                         _MenuAction(

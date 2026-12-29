@@ -11,6 +11,7 @@ import 'package:provider/provider.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
+import '../models/offline_file_record.dart';
 import '../models/vault_entry.dart';
 import '../models/vault_tree.dart';
 import '../providers/app_settings_provider.dart';
@@ -19,11 +20,16 @@ import '../providers/drive_ui_provider.dart';
 import '../providers/session_provider.dart';
 import '../providers/shared_vault_provider.dart';
 import '../providers/vault_provider.dart';
+import '../services/app_secure_storage.dart';
 import '../services/cache_manager.dart';
 import '../services/cover_cache_service.dart';
+import '../services/crypto/encrypted_video_proxy_server.dart';
+import '../services/crypto/tvenc_format.dart';
+import '../services/crypto/tvenc_key_service.dart';
 import '../services/file_export.dart';
 import '../services/file_intake.dart';
 import '../services/index_db.dart';
+import '../services/offline_download_service.dart';
 import '../services/shared_vault_manager.dart';
 import '../services/telegram/channel_service.dart';
 import '../services/transfer_service.dart';
@@ -31,12 +37,15 @@ import '../services/vault_service.dart';
 import '../settings/app_settings.dart';
 import '../utils/cover_picker.dart';
 import '../utils/entry_name.dart';
+import '../utils/file_viewer_kind.dart';
 import '../utils/search_history.dart';
 import '../utils/trash.dart';
 import '../widgets/app_ui_components.dart';
 import '../widgets/app_update_banner.dart';
 import '../widgets/app_update_modal.dart';
 import '../widgets/cover_prefetch_progress_bar.dart';
+import '../widgets/crypto/encrypted_upload_dialog.dart';
+import '../widgets/crypto/vault_passphrase_dialog.dart';
 import '../widgets/drive_sidebar.dart';
 import '../widgets/drive_top_bar.dart';
 import '../widgets/drop_upload_overlay.dart';
@@ -46,7 +55,11 @@ import '../widgets/upload_activity_panel.dart';
 import '../widgets/vault_menu_sheet.dart';
 import '../widgets/vault_rescan_dialog.dart';
 import 'browser_screen.dart';
+import 'downloads_screen.dart';
 import 'preview_screen.dart';
+import 'readers/cbz_reader_screen.dart';
+import 'readers/ebook_reader_screen.dart';
+import 'readers/video_player_screen.dart';
 import 'settings_screen.dart';
 import 'shared_vault_screen.dart';
 import 'tags_screen.dart';
@@ -65,6 +78,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   late final SharedVaultManager _sharedVaultManager;
   late final SharedVaultProvider _sharedVaultProvider;
   late final CoverCacheService _coverCacheService;
+  late final OfflineDownloadService _offlineService;
+  late final TvencKeyService _tvencKeyService;
 
   StreamSubscription<void>? _channelSub;
   StreamSubscription<List<SharedMediaFile>>? _shareSub;
@@ -99,6 +114,18 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       td: session.boot.td,
       cacheRootPath: p.join(session.boot.auth.databaseDirectory, 'covers'),
     );
+    _offlineService = OfflineDownloadService(
+      accountDb: session.accountDb,
+      offlineRootDir: p.join(
+        session.boot.auth.databaseDirectory,
+        'offline_downloads',
+      ),
+    );
+    _tvencKeyService = TvencKeyService(
+      storage: AppSecureStorage(),
+      accountKeyScope: '${session.primaryVaultChatId ?? 0}',
+    );
+    unawaited(_offlineService.refresh());
 
     _vaultProvider.refresh();
     _channelSub = session.channel!.changes.stream.listen((_) => _vaultProvider.refresh());
@@ -166,6 +193,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     _queueSub?.cancel();
     _sharedVaultProvider.dispose();
     _coverCacheService.dispose();
+    _offlineService.dispose();
     unawaited(_sharedVaultManager.dispose());
     _vaultProvider.dispose();
     _driveUi.dispose();
@@ -358,47 +386,133 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       ? _sharedVaultProvider.currentFolder
       : _vaultProvider.currentFolder;
 
+  bool _isUnencryptedVideoName(String pathOrName) {
+    final lower = pathOrName.toLowerCase();
+    if (lower.endsWith('.tvenc')) return false;
+    return viewerKindOf(pathOrName) == ViewerKind.video;
+  }
+
+  Future<({bool encrypt, Uint8List? masterSecret})?> _promptUploadEncryptionIfNeeded(
+    List<(String local, String dest)> items, {
+    required VaultService vault,
+  }) async {
+    final videos = items.where((it) => _isUnencryptedVideoName(it.$2)).toList();
+    if (videos.isEmpty) return (encrypt: false, masterSecret: null);
+    if (!mounted) return null;
+
+    var totalBytes = 0;
+    final videoNames = <String>[];
+    for (final (local, dest) in videos) {
+      videoNames.add(dest.substring(dest.lastIndexOf('/') + 1));
+      try {
+        totalBytes += await File(local).length();
+      } catch (_) {}
+    }
+    if (!mounted) return null;
+
+    final destFolder = _activeUploadFolder;
+    final choice = await showEncryptedUploadOptionsDialog(
+      context,
+      videoNames: videoNames,
+      totalBytes: totalBytes,
+      destFolder: destFolder,
+    );
+    if (choice == null) return null;
+    if (!choice) return (encrypt: false, masterSecret: null);
+
+    if (!mounted) return null;
+    final ok = await ensureVaultPassphraseConfigured(
+      context,
+      keyService: _tvencKeyService,
+      primaryChatId: vault.chatId,
+    );
+    if (!ok || !mounted) return null;
+
+    final masterSecret =
+        await _tvencKeyService.tryResolveMasterSecretForChat(vault.chatId);
+    if (masterSecret == null) return null;
+    return (encrypt: true, masterSecret: masterSecret);
+  }
+
   Future<void> _enqueueUploads(
     List<(String, String)> picked, {
     VaultService? targetVault,
   }) async {
     if (picked.isEmpty) return;
     final session = context.read<SessionProvider>();
+    final initialVault = targetVault ?? session.vault;
+    if (initialVault == null) return;
+
+    final encDecision = await _promptUploadEncryptionIfNeeded(
+      picked,
+      vault: initialVault,
+    );
+    if (encDecision == null) {
+      for (final (local, _) in picked) {
+        unawaited(cleanupStagedFile(local));
+      }
+      return;
+    }
+
+    final masterSecret = encDecision.masterSecret;
     var queued = 0;
-    for (final (local, dest) in picked) {
-      if (!mounted) return;
-      final vault = targetVault ?? session.vault;
-      if (vault == null) return;
-      final digest = await sha256.bind(File(local).openRead()).first;
-      final dup = await vault.checkDuplicate(digest.toString());
-      if (dup != null) {
-        if (!mounted) {
+    try {
+      for (final (local, dest) in picked) {
+        if (!mounted) return;
+        final vault = targetVault ?? session.vault;
+        if (vault == null) return;
+        final shouldEncrypt =
+            encDecision.encrypt && _isUnencryptedVideoName(dest);
+        if (!shouldEncrypt) {
+          final digest = await sha256.bind(File(local).openRead()).first;
+          final dup = await vault.checkDuplicate(digest.toString());
+          if (dup != null) {
+            if (!mounted) {
+              unawaited(cleanupStagedFile(local));
+              return;
+            }
+            final settings = context.read<AppSettingsProvider>();
+            final go = await showDialog<bool>(
+              context: context,
+              builder: (ctx) => AlertDialog(
+                content:
+                    Text(settings.t('dup_upload_message', {'path': dup.path})),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(ctx, false),
+                    child: Text(settings.t('dup_skip')),
+                  ),
+                  FilledButton(
+                    onPressed: () => Navigator.pop(ctx, true),
+                    child: Text(settings.t('dup_upload')),
+                  ),
+                ],
+              ),
+            );
+            if (go != true) {
+              unawaited(cleanupStagedFile(local));
+              continue;
+            }
+          }
+        }
+        final activeVault = targetVault ?? session.vault;
+        if (!mounted || activeVault == null) {
           unawaited(cleanupStagedFile(local));
           return;
         }
-        final settings = context.read<AppSettingsProvider>();
-        final go = await showDialog<bool>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            content: Text(settings.t('dup_upload_message', {'path': dup.path})),
-            actions: [
-              TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(settings.t('dup_skip'))),
-              FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(settings.t('dup_upload'))),
-            ],
-          ),
-        );
-        if (go != true) {
-          unawaited(cleanupStagedFile(local));
-          continue;
+        if (shouldEncrypt && masterSecret != null) {
+          activeVault.enqueueEncryptedUpload(
+            File(local),
+            dest,
+            masterSecret: masterSecret,
+          );
+        } else {
+          activeVault.enqueueUpload(File(local), dest);
         }
+        queued++;
       }
-      final activeVault = targetVault ?? session.vault;
-      if (!mounted || activeVault == null) {
-        unawaited(cleanupStagedFile(local));
-        return;
-      }
-      activeVault.enqueueUpload(File(local), dest);
-      queued++;
+    } finally {
+      masterSecret?.fillRange(0, masterSecret.length, 0);
     }
     if (queued > 0 && mounted) {
       final settings = context.read<AppSettingsProvider>();
@@ -515,6 +629,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     final vault = await _activeUploadVault();
     if (vault == null || !mounted) return;
     final destFolder = _activeUploadFolder;
+    final stagedItems = <(String, String)>[];
     var queued = 0;
     try {
       for (final xfile in detail.files) {
@@ -523,23 +638,59 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           for (final sub in Directory(xfile.path).listSync(recursive: true).whereType<File>()) {
             final dest = destPathFor(sub.path, pickedRoot: xfile.path, destFolder: destFolder);
             final staged = await stageLocalFile(sub.path);
-            vault.enqueueUpload(File(staged), dest);
-            queued++;
+            stagedItems.add((staged, dest));
           }
         } else {
           final dest = destPathFor(xfile.path, destFolder: destFolder);
           final staged = await stageLocalFile(xfile.path);
-          vault.enqueueUpload(File(staged), dest);
-          queued++;
+          stagedItems.add((staged, dest));
         }
       }
     } on FileSystemException catch (e) {
+      for (final (local, _) in stagedItems) {
+        unawaited(cleanupStagedFile(local));
+      }
       if (!mounted) return;
       final settings = context.read<AppSettingsProvider>();
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(settings.t('read_file_error', {'error': e.message}))),
       );
       return;
+    }
+    if (stagedItems.isEmpty || !mounted) {
+      for (final (local, _) in stagedItems) {
+        unawaited(cleanupStagedFile(local));
+      }
+      return;
+    }
+    final encDecision = await _promptUploadEncryptionIfNeeded(
+      stagedItems,
+      vault: vault,
+    );
+    if (encDecision == null) {
+      for (final (local, _) in stagedItems) {
+        unawaited(cleanupStagedFile(local));
+      }
+      return;
+    }
+    final masterSecret = encDecision.masterSecret;
+    try {
+      for (final (staged, dest) in stagedItems) {
+        if (encDecision.encrypt &&
+            masterSecret != null &&
+            _isUnencryptedVideoName(dest)) {
+          vault.enqueueEncryptedUpload(
+            File(staged),
+            dest,
+            masterSecret: masterSecret,
+          );
+        } else {
+          vault.enqueueUpload(File(staged), dest);
+        }
+        queued++;
+      }
+    } finally {
+      masterSecret?.fillRange(0, masterSecret.length, 0);
     }
     if (queued > 0 && mounted) {
       final settings = context.read<AppSettingsProvider>();
@@ -660,44 +811,128 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     final session = context.read<SessionProvider>();
     final settings = context.read<AppSettingsProvider>();
     if (!mounted) return;
-    try {
-      final dest = await exportVaultEntry(
-        db: session.accountDb,
-        vault: vault,
-        entry: e,
-        onDownloading: (task, done) async {
-          if (!mounted) return;
-          var dialogOpen = true;
-          BuildContext? dialogCtx;
-          showDialog<void>(
-            context: context,
-            barrierDismissible: false,
-            builder: (ctx) {
-              dialogCtx = ctx;
-              return AlertDialog(
-                title: Text(settings.t('downloading_title', {'name': e.name})),
-                content: StreamBuilder<double>(
-                  stream: task.progress,
-                  builder: (_, s) => LinearProgressIndicator(value: s.data),
-                ),
-              );
-            },
-          ).whenComplete(() {
+
+    Future<void> Function(TransferTask task, Future<void> done) downloadUi() {
+      return (task, done) async {
+        if (!mounted) return;
+        var dialogOpen = true;
+        BuildContext? dialogCtx;
+        showDialog<void>(
+          context: context,
+          barrierDismissible: false,
+          builder: (ctx) {
+            dialogCtx = ctx;
+            return AlertDialog(
+              title: Text(settings.t('downloading_title', {'name': e.name})),
+              content: StreamBuilder<double>(
+                stream: task.progress,
+                builder: (_, s) => LinearProgressIndicator(value: s.data),
+              ),
+            );
+          },
+        ).whenComplete(() {
+          dialogOpen = false;
+          dialogCtx = null;
+        });
+        try {
+          await done;
+        } finally {
+          final ctx = dialogCtx;
+          if (dialogOpen && ctx != null && ctx.mounted) {
             dialogOpen = false;
             dialogCtx = null;
-          });
-          try {
-            await done;
-          } finally {
-            final ctx = dialogCtx;
-            if (dialogOpen && ctx != null && ctx.mounted) {
-              dialogOpen = false;
-              dialogCtx = null;
-              Navigator.of(ctx).pop();
-            }
+            Navigator.of(ctx).pop();
           }
-        },
-      );
+        }
+      };
+    }
+
+    try {
+      String? dest;
+      if (e.isEncrypted) {
+        final mode = await showModalBottomSheet<EncryptedExportMode>(
+          context: context,
+          builder: (ctx) => SafeArea(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      settings.t('tvenc_export_sheet_title'),
+                      style: Theme.of(ctx).textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
+                    ),
+                  ),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.lock_open_rounded),
+                  title: Text(settings.t('tvenc_export_decrypted_title')),
+                  subtitle: Text(
+                    settings.t(
+                      'tvenc_export_decrypted_subtitle',
+                      {'name': e.displayName},
+                    ),
+                  ),
+                  onTap: () => Navigator.pop(
+                    ctx,
+                    EncryptedExportMode.decryptedOriginal,
+                  ),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.enhanced_encryption_outlined),
+                  title: Text(settings.t('tvenc_export_raw_title')),
+                  subtitle: Text(settings.t('tvenc_export_raw_subtitle')),
+                  onTap: () => Navigator.pop(
+                    ctx,
+                    EncryptedExportMode.rawEncryptedBackup,
+                  ),
+                ),
+                const SizedBox(height: 8),
+              ],
+            ),
+          ),
+        );
+        if (mode == null || !mounted) return;
+
+        Uint8List? fileAesKey;
+        try {
+          if (mode == EncryptedExportMode.decryptedOriginal) {
+            var localPath = e.localPath ?? await vault.readLocalPath(e.messageId);
+            if (localPath == null || !File(localPath).existsSync()) {
+              final (task, done) = vault.enqueueDownload(e);
+              await downloadUi()(task, done);
+              localPath = await vault.readLocalPath(e.messageId);
+            }
+            if (localPath == null || !File(localPath).existsSync()) {
+              throw StateError('Không tải được ${e.name}');
+            }
+            final derived = await _resolveFileKeyForEncryptedFile(localPath);
+            if (derived == null || !mounted) return;
+            fileAesKey = derived.aesKeyBytes;
+          }
+          dest = await exportEncryptedVaultEntry(
+            db: session.accountDb,
+            vault: vault,
+            entry: e,
+            mode: mode,
+            fileAesKey: fileAesKey,
+            onDownloading: downloadUi(),
+          );
+        } finally {
+          fileAesKey?.fillRange(0, fileAesKey.length, 0);
+        }
+      } else {
+        dest = await exportVaultEntry(
+          db: session.accountDb,
+          vault: vault,
+          entry: e,
+          onDownloading: downloadUi(),
+        );
+      }
       if (!mounted || dest == null) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(settings.t('saved_to', {'dest': dest}))),
@@ -710,8 +945,16 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _pushPreview(VaultEntry e, String localPath, {required IndexDb entryDb}) async {
+  Future<void> _pushPreview(
+    VaultEntry e,
+    String localPath, {
+    required IndexDb entryDb,
+    int? chatId,
+  }) async {
     final session = context.read<SessionProvider>();
+    final activeChatId =
+        chatId ?? session.activeVaultChatId ?? session.primaryVaultChatId ?? 0;
+    final progressDb = session.accountDb;
     await entryDb.touchLastUsed(e.messageId);
     final limit = await session.accountDb.getCacheLimitBytes();
     final cached = await entryDb.getCached();
@@ -729,23 +972,271 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       }
     }
     if (!mounted) return;
-    Navigator.push(
-      context,
-      MaterialPageRoute(builder: (_) => PreviewScreen(entry: e, localPath: localPath)),
+    _navigateToViewer(
+      chatId: activeChatId,
+      entry: e,
+      localPath: localPath,
+      progressDb: progressDb,
     );
   }
 
-  /// Click file — ảnh/text mở preview trực tiếp; loại khác chỉ mở nếu đã cache.
+  Future<TvencDerivedFileKey?> _resolveFileKeyForEncryptedFile(
+    String localPath,
+  ) async {
+    final raf = await File(localPath).open(mode: FileMode.read);
+    final TvencHeader header;
+    try {
+      header = await TvencCipher.readHeader(raf);
+    } finally {
+      await raf.close();
+    }
+    var derived = await _tvencKeyService.tryResolveFileKeyForHeader(header);
+    if (derived != null) return derived;
+    if (!mounted) return null;
+    return showUnlockEncryptedVideoDialog(
+      context,
+      keyService: _tvencKeyService,
+      header: header,
+    );
+  }
+
+  Future<void> _openEncryptedVideo({
+    required int chatId,
+    required VaultEntry entry,
+    required String localPath,
+    required IndexDb progressDb,
+  }) async {
+    final settings = context.read<AppSettingsProvider>();
+    Uint8List? fileAesKey;
+    try {
+      final derived = await _resolveFileKeyForEncryptedFile(localPath);
+      if (derived == null || !mounted) return;
+      fileAesKey = derived.aesKeyBytes;
+      final proxySession = await EncryptedVideoProxyServer.startSession(
+        encryptedFile: File(localPath),
+        fileAesKey: fileAesKey,
+      );
+      fileAesKey.fillRange(0, fileAesKey.length, 0);
+      fileAesKey = null;
+      if (!mounted) {
+        await proxySession.dispose();
+        return;
+      }
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => VideoPlayerScreen(
+            chatId: chatId,
+            entry: entry,
+            mediaUri: proxySession.streamUri.toString(),
+            progressDb: progressDb,
+            displayTitle: entry.displayName,
+            onDisposeAsync: proxySession.dispose,
+          ),
+        ),
+      ).whenComplete(() {
+        if (mounted) unawaited(_offlineService.refresh());
+      });
+    } catch (err) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(settings.t('action_failed', {'error': '$err'}))),
+      );
+    } finally {
+      fileAesKey?.fillRange(0, fileAesKey.length, 0);
+    }
+  }
+
+  void _navigateToViewer({
+    required int chatId,
+    required VaultEntry entry,
+    required String localPath,
+    required IndexDb progressDb,
+  }) {
+    if (entry.isEncrypted) {
+      unawaited(
+        _openEncryptedVideo(
+          chatId: chatId,
+          entry: entry,
+          localPath: localPath,
+          progressDb: progressDb,
+        ),
+      );
+      return;
+    }
+    final kind = viewerKindOf(entry.name);
+    final Widget screen = switch (kind) {
+      ViewerKind.comic => CbzReaderScreen(
+          chatId: chatId,
+          entry: entry,
+          localPath: localPath,
+          progressDb: progressDb,
+        ),
+      ViewerKind.ebook => EbookReaderScreen(
+          chatId: chatId,
+          entry: entry,
+          localPath: localPath,
+          progressDb: progressDb,
+        ),
+      ViewerKind.video => VideoPlayerScreen(
+          chatId: chatId,
+          entry: entry,
+          mediaUri: Uri.file(localPath).toString(),
+          progressDb: progressDb,
+          displayTitle: entry.name,
+        ),
+      _ => PreviewScreen(
+          entry: entry,
+          localPath: localPath,
+          chatId: chatId,
+          progressDb: progressDb,
+        ),
+    };
+    Navigator.push(context, MaterialPageRoute(builder: (_) => screen)).whenComplete(
+      () {
+        if (mounted) unawaited(_offlineService.refresh());
+      },
+    );
+  }
+
+  void _openOfflineItem(OfflineFileWithProgress item) {
+    final session = context.read<SessionProvider>();
+    final file = item.file;
+    VaultEncryptionMeta? enc;
+    if (file.isEncrypted || file.vaultPath.toLowerCase().endsWith('.tvenc')) {
+      final base = file.vaultPath.toLowerCase().endsWith('.tvenc')
+          ? file.vaultPath.substring(0, file.vaultPath.length - '.tvenc'.length)
+          : file.vaultPath;
+      final dot = base.lastIndexOf('.');
+      final ext = (dot > 0 && dot < base.length - 1)
+          ? base.substring(dot + 1).toLowerCase()
+          : 'mp4';
+      enc = VaultEncryptionMeta(origExt: ext);
+    }
+    final entry = VaultEntry(
+      messageId: file.messageId,
+      path: file.vaultPath,
+      size: file.size,
+      mtime: file.downloadedAt,
+      sha256: file.sha256,
+      localPath: file.offlinePath,
+      enc: enc,
+    );
+    _navigateToViewer(
+      chatId: file.chatId,
+      entry: entry,
+      localPath: file.offlinePath,
+      progressDb: session.accountDb,
+    );
+  }
+
+  Future<void> _pinFileOffline(VaultEntry e) async {
+    final session = context.read<SessionProvider>();
+    final settings = context.read<AppSettingsProvider>();
+    final vault = session.vault;
+    final chatId = session.activeVaultChatId;
+    if (vault == null || chatId == null || !mounted) return;
+    try {
+      await _offlineService.pinEntryOffline(
+        vault: vault,
+        chatId: chatId,
+        vaultTitle: _vaultProvider.activeVaultTitle,
+        entry: e,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(settings.t('offline_pinned_snack', {'name': e.name})),
+        ),
+      );
+    } catch (err) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(settings.t('action_failed', {'error': '$err'}))),
+      );
+    }
+  }
+
+  Future<void> _unpinFileOffline(VaultEntry e) async {
+    final session = context.read<SessionProvider>();
+    final settings = context.read<AppSettingsProvider>();
+    final chatId = session.activeVaultChatId;
+    if (chatId == null) return;
+    await _offlineService.removeOfflineCopy(chatId, e.messageId);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(settings.t('offline_unpinned_snack', {'name': e.name})),
+      ),
+    );
+  }
+
+  Future<void> _pinFolderOffline(String folderPath) async {
+    final session = context.read<SessionProvider>();
+    final settings = context.read<AppSettingsProvider>();
+    final vault = session.vault;
+    final chatId = session.activeVaultChatId;
+    if (vault == null || chatId == null || !mounted) return;
+    try {
+      final result = await _offlineService.pinFolderOffline(
+        vault: vault,
+        chatId: chatId,
+        vaultTitle: _vaultProvider.activeVaultTitle,
+        folderPrefix: folderPath,
+      );
+      if (!mounted) return;
+      final message = result.pinned == 0 && result.failed == 0
+          ? settings.t('offline_folder_pin_empty')
+          : result.failed == 0
+          ? settings.t('offline_folder_pinned_snack', {
+              'pinned': '${result.pinned}',
+            })
+          : settings.t('offline_folder_pinned_partial', {
+              'pinned': '${result.pinned}',
+              'failed': '${result.failed}',
+            });
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    } catch (err) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(settings.t('action_failed', {'error': '$err'}))),
+      );
+    }
+  }
+
+  /// Click file — kiểm tra bản offline trước; ảnh/text mở preview trực tiếp;
+  /// loại khác chỉ mở nếu đã cache.
   Future<void> _openFile(VaultEntry e) async {
+    final session = context.read<SessionProvider>();
+    final activeChatId = session.activeVaultChatId;
+    if (activeChatId != null) {
+      final offlinePath = await _offlineService.resolveExistingOfflinePath(
+        activeChatId,
+        e.messageId,
+      );
+      if (offlinePath != null && mounted) {
+        _navigateToViewer(
+          chatId: activeChatId,
+          entry: e,
+          localPath: offlinePath,
+          progressDb: session.accountDb,
+        );
+        return;
+      }
+    }
     if (isDirectPreviewable(e.name)) {
       await _previewFile(e);
       return;
     }
-    final session = context.read<SessionProvider>();
     final vault = session.vault!;
     final localPath = e.localPath ?? await vault.readLocalPath(e.messageId);
     if (localPath != null && File(localPath).existsSync()) {
-      await _pushPreview(e, localPath, entryDb: session.activeVaultDb);
+      await _pushPreview(
+        e,
+        localPath,
+        entryDb: session.activeVaultDb,
+        chatId: activeChatId,
+      );
       return;
     }
     if (!mounted) return;
@@ -758,7 +1249,12 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   /// Menu «Xem trước» — tải về cache rồi mở preview.
   Future<void> _previewFile(VaultEntry e) {
     final session = context.read<SessionProvider>();
-    return _previewFileFrom(e, vault: session.vault!, entryDb: session.activeVaultDb);
+    return _previewFileFrom(
+      e,
+      vault: session.vault!,
+      entryDb: session.activeVaultDb,
+      chatId: session.activeVaultChatId,
+    );
   }
 
   Future<void> _previewSharedFile(int chatId, VaultEntry e) async {
@@ -770,15 +1266,39 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     );
     final sharedDb = _sharedVaultManager.dbFor(chatId);
     if (sharedVault == null || sharedDb == null) return;
-    await _previewFileFrom(e, vault: sharedVault, entryDb: sharedDb);
+    await _previewFileFrom(
+      e,
+      vault: sharedVault,
+      entryDb: sharedDb,
+      chatId: chatId,
+    );
   }
 
   Future<void> _previewFileFrom(
     VaultEntry e, {
     required VaultService vault,
     required IndexDb entryDb,
+    int? chatId,
   }) async {
+    final session = context.read<SessionProvider>();
     final settings = context.read<AppSettingsProvider>();
+    final effectiveChatId =
+        chatId ?? session.activeVaultChatId ?? session.primaryVaultChatId;
+    if (effectiveChatId != null) {
+      final offlinePath = await _offlineService.resolveExistingOfflinePath(
+        effectiveChatId,
+        e.messageId,
+      );
+      if (offlinePath != null && mounted) {
+        _navigateToViewer(
+          chatId: effectiveChatId,
+          entry: e,
+          localPath: offlinePath,
+          progressDb: session.accountDb,
+        );
+        return;
+      }
+    }
     var localPath = e.localPath ?? await vault.readLocalPath(e.messageId);
     if (localPath == null || !File(localPath).existsSync()) {
       final (task, done) = vault.enqueueDownload(e);
@@ -829,7 +1349,12 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         return;
       }
     }
-    await _pushPreview(e, localPath, entryDb: entryDb);
+    await _pushPreview(
+      e,
+      localPath,
+      entryDb: entryDb,
+      chatId: effectiveChatId,
+    );
   }
 
   Future<void> _handlePrefetchCovers() async {
@@ -926,6 +1451,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             onOpenFile: _openFile,
             onPreviewFile: _previewFile,
             onSaveFile: _saveFile,
+            onPinOffline: _pinFileOffline,
+            onUnpinOffline: _unpinFileOffline,
             onOpenFolder: (folderPath) {
               final q = ui.searchQuery.trim();
               if (q.isNotEmpty) {
@@ -946,6 +1473,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               onPreviewFile: _previewFile,
               onSaveFile: _saveFile,
               onSaveFolder: _saveFolder,
+              onPinOffline: _pinFileOffline,
+              onUnpinOffline: _unpinFileOffline,
+              onPinFolderOffline: _pinFolderOffline,
               onCreateFolderInCurrent: _createFolderInCurrent,
               onUploadFiles: _uploadFiles,
               onUploadFolder: _uploadFolder,
@@ -961,6 +1491,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             ),
           DriveSection.transfers =>
             const TransfersScreen(showAppBar: false, showHeader: false),
+          DriveSection.downloads => DownloadsScreen(
+              onOpenItem: _openOfflineItem,
+            ),
           DriveSection.settings =>
             const SettingsScreen(showAppBar: false, showHeader: false),
         };
@@ -1050,7 +1583,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         ChangeNotifierProvider.value(value: _vaultProvider),
         ChangeNotifierProvider.value(value: _driveUi),
         ChangeNotifierProvider.value(value: _sharedVaultProvider),
+        ChangeNotifierProvider.value(value: _offlineService),
         Provider<CoverCacheService>.value(value: _coverCacheService),
+        Provider<TvencKeyService>.value(value: _tvencKeyService),
       ],
       child: LayoutBuilder(
         builder: (context, constraints) {

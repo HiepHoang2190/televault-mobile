@@ -166,6 +166,10 @@ class _DriveTopBarState extends State<DriveTopBar> {
           Icons.swap_vert_rounded,
           s['transfers_title'] ?? 'Transfers',
         ),
+      DriveSection.downloads => (
+          Icons.offline_pin_rounded,
+          s['downloads_title'] ?? 'Downloads',
+        ),
       DriveSection.settings => (
           Icons.settings_rounded,
           s['settings_title'] ?? 'Settings',

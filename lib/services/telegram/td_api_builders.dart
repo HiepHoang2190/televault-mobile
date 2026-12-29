@@ -24,9 +24,18 @@ Map<String, dynamic> inputMessageDocument({
   };
 }
 
-/// Bật khi extension không phải MIME chuẩn (cbz, cbr, epub...).
+/// Bật khi extension không phải MIME chuẩn (cbz, cbr, epub, tvenc, bin...).
 bool shouldDisableContentTypeDetection(String path) {
-  const exotic = {'.cbz', '.cbr', '.cb7', '.epub', '.mobi', '.azw3'};
+  const exotic = {
+    '.cbz',
+    '.cbr',
+    '.cb7',
+    '.epub',
+    '.mobi',
+    '.azw3',
+    '.tvenc',
+    '.bin',
+  };
   final dot = path.lastIndexOf('.');
   if (dot < 0) return false;
   return exotic.contains(path.substring(dot).toLowerCase());

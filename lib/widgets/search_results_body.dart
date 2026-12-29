@@ -10,6 +10,7 @@ import '../providers/drive_ui_provider.dart';
 import '../providers/session_provider.dart';
 import '../providers/vault_provider.dart';
 import '../services/index_db.dart';
+import '../services/offline_download_service.dart';
 import '../utils/entry_name.dart';
 import '../utils/trash.dart';
 import 'app_breakpoints.dart';
@@ -30,6 +31,8 @@ class SearchResultsBody extends StatefulWidget {
   final void Function(VaultEntry) onOpenFile;
   final void Function(VaultEntry) onPreviewFile;
   final Future<void> Function(VaultEntry) onSaveFile;
+  final Future<void> Function(VaultEntry)? onPinOffline;
+  final Future<void> Function(VaultEntry)? onUnpinOffline;
   final ValueChanged<String>? onOpenFolder;
 
   const SearchResultsBody({
@@ -42,6 +45,8 @@ class SearchResultsBody extends StatefulWidget {
     required this.onOpenFile,
     required this.onPreviewFile,
     required this.onSaveFile,
+    this.onPinOffline,
+    this.onUnpinOffline,
     this.onOpenFolder,
   });
 
@@ -277,6 +282,12 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
         case 'preview':
           widget.onPreviewFile(e);
           return;
+        case 'pin_offline':
+          if (widget.onPinOffline != null) await widget.onPinOffline!(e);
+          return;
+        case 'unpin_offline':
+          if (widget.onUnpinOffline != null) await widget.onUnpinOffline!(e);
+          return;
         case 'save':
           await widget.onSaveFile(e);
           return;
@@ -299,15 +310,38 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
     }
     final targets = _targetsForAction(entry, visibleFiles, ui);
     final inTrash = targets.every((e) => isInTrash(e.path));
+    bool allPinned = false;
+    try {
+      final offline = context.read<OfflineDownloadService>();
+      final chatId = context.read<SessionProvider>().activeVaultChatId;
+      if (chatId != null && targets.isNotEmpty) {
+        allPinned = targets.every((e) => offline.isPinned(chatId, e.messageId));
+      }
+    } catch (_) {}
     final action = await showVaultFileContextMenu(
       context,
       globalPosition: details.globalPosition,
       inTrash: inTrash,
       selectionCount: targets.length,
+      isPinnedOffline: allPinned,
     );
     if (action == null || !context.mounted) return;
     try {
       switch (action) {
+        case VaultFileContextAction.pinOffline:
+          if (widget.onPinOffline != null) {
+            for (final e in targets) {
+              await widget.onPinOffline!(e);
+            }
+          }
+          return;
+        case VaultFileContextAction.unpinOffline:
+          if (widget.onUnpinOffline != null) {
+            for (final e in targets) {
+              await widget.onUnpinOffline!(e);
+            }
+          }
+          return;
         case VaultFileContextAction.download:
           for (final e in targets) {
             await widget.onSaveFile(e);

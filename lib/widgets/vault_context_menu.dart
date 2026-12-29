@@ -6,13 +6,21 @@ import 'vault_menu_items.dart';
 
 enum VaultContextAction { newFolder, uploadFile, uploadFolder }
 
-enum VaultFileContextAction { download, move, delete, restore }
+enum VaultFileContextAction {
+  pinOffline,
+  unpinOffline,
+  download,
+  move,
+  delete,
+  restore,
+}
 
 Future<VaultFileContextAction?> showVaultFileContextMenu(
   BuildContext context, {
   required Offset globalPosition,
   required bool inTrash,
   required int selectionCount,
+  bool isPinnedOffline = false,
 }) async {
   final s = context.read<AppSettingsProvider>().labels;
   final suffix = selectionCount > 1 ? ' ($selectionCount)' : '';
@@ -50,6 +58,18 @@ Future<VaultFileContextAction?> showVaultFileContextMenu(
       globalPosition.dy + 1,
     ),
     items: [
+      if (isPinnedOffline)
+        vaultPopupMenuItem(
+          value: VaultFileContextAction.unpinOffline,
+          icon: Icons.delete_outline_rounded,
+          label: '${s['action_unpin_offline']!}$suffix',
+        )
+      else
+        vaultPopupMenuItem(
+          value: VaultFileContextAction.pinOffline,
+          icon: Icons.offline_pin_outlined,
+          label: '${s['action_pin_offline']!}$suffix',
+        ),
       vaultPopupMenuItem(
         value: VaultFileContextAction.download,
         icon: Icons.download_outlined,

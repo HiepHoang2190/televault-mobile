@@ -1,13 +1,17 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:collection/collection.dart';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 
 import '../models/caption_codec.dart';
 import '../models/pending_transfer.dart';
 import '../models/vault_entry.dart';
+import 'crypto/tvenc_format.dart';
 import 'file_intake.dart';
 import 'index_db.dart';
 import 'telegram/channel_service.dart';
@@ -26,6 +30,8 @@ class FolderMoveException implements Exception {
 }
 
 class VaultService {
+  static const int defaultMaxSinglePartBytes = 1900 * 1024 * 1024;
+
   final TdSender td;
   final IndexDb db;
   final ChannelService channel;
@@ -493,6 +499,355 @@ class VaultService {
       return queue.add(task);
     }();
     return (task, done);
+  }
+
+  (TransferTask, Future<void>) enqueueEncryptedUpload(
+    File localVideo,
+    String destVirtualPath, {
+    required Uint8List masterSecret,
+    int maxSinglePartBytes = defaultMaxSinglePartBytes,
+    int chunkPlaintextSize = TvencCipher.defaultChunkSize,
+  }) {
+    if (maxSinglePartBytes <= 0) {
+      throw ArgumentError.value(
+        maxSinglePartBytes,
+        'maxSinglePartBytes',
+        'Must be greater than 0',
+      );
+    }
+    final normalized = _normalizeTvencDestPath(destVirtualPath);
+    final label = normalized.origName;
+    final masterCopy = Uint8List.fromList(masterSecret);
+    final task = _attachTaskCallbacks(TransferTask(
+      id: 'upenc:${chatId}_${DateTime.now().microsecondsSinceEpoch}_${++_taskSeq}',
+      kind: TransferKind.upload,
+      label: label,
+      localPath: localVideo.path,
+      destPath: normalized.vaultPath,
+      run: (report) => _runEncryptedUpload(
+        localVideo,
+        normalized.vaultPath,
+        origExt: normalized.origExt,
+        origName: normalized.origName,
+        masterSecretCopy: masterCopy,
+        maxSinglePartBytes: maxSinglePartBytes,
+        chunkPlaintextSize: chunkPlaintextSize,
+        report: report,
+      ),
+    ));
+    final done = () async {
+      try {
+        await _bindPersistedTransfer(task, () async {
+          final size = await localVideo.length();
+          return db.transferAdd(
+            kind: TransferKind.upload,
+            label: label,
+            localPath: localVideo.path,
+            destPath: normalized.vaultPath,
+            size: size,
+          );
+        }, sizeOf: () => localVideo.length());
+        return await queue.add(task);
+      } finally {
+        masterCopy.fillRange(0, masterCopy.length, 0);
+      }
+    }();
+    return (task, done);
+  }
+
+  ({String vaultPath, String origExt, String origName}) _normalizeTvencDestPath(
+    String destVirtualPath,
+  ) {
+    final normalized = destVirtualPath.replaceAll('\\', '/');
+    final withoutSuffix = normalized.toLowerCase().endsWith('.tvenc')
+        ? normalized.substring(0, normalized.length - '.tvenc'.length)
+        : normalized;
+    final origName = withoutSuffix.substring(withoutSuffix.lastIndexOf('/') + 1);
+    final dot = origName.lastIndexOf('.');
+    final origExt = (dot > 0 && dot < origName.length - 1)
+        ? origName.substring(dot + 1).toLowerCase()
+        : 'mp4';
+    return (
+      vaultPath: '$withoutSuffix.tvenc',
+      origExt: origExt,
+      origName: origName,
+    );
+  }
+
+  static String _randomHex16() {
+    final rng = Random.secure();
+    final bytes = List<int>.generate(8, (_) => rng.nextInt(256));
+    return bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+  }
+
+  static String _mimeTypeForExtension(String ext) => switch (ext.toLowerCase()) {
+        'mp4' || 'm4v' => 'video/mp4',
+        'mkv' => 'video/x-matroska',
+        'mov' => 'video/quicktime',
+        'webm' => 'video/webm',
+        'avi' => 'video/x-msvideo',
+        'mp3' => 'audio/mpeg',
+        'm4a' => 'audio/mp4',
+        'flac' => 'audio/flac',
+        'ogg' => 'audio/ogg',
+        _ => 'application/octet-stream',
+      };
+
+  Future<Directory> _resolveEncryptedStagingDir() async {
+    try {
+      final support = await getApplicationSupportDirectory();
+      final dir = Directory(p.join(support.path, 'upload_staging'));
+      dir.createSync(recursive: true);
+      return dir;
+    } catch (_) {
+      final dir = Directory(
+        p.join(Directory.systemTemp.path, 'televault_upload_staging'),
+      );
+      dir.createSync(recursive: true);
+      return dir;
+    }
+  }
+
+  Future<int> _sendAndAwaitDocument({
+    required File file,
+    required String captionText,
+    required int totalBytes,
+    required ProgressReporter report,
+    bool disableContentTypeDetection = true,
+  }) async {
+    int? tempId;
+    int? messageId;
+    try {
+      final sent = await td.send({
+        '@type': 'sendMessage',
+        'chat_id': chatId,
+        'input_message_content': inputMessageDocument(
+          filePath: file.path,
+          captionText: captionText,
+          legacyApi: legacyTdApi,
+          disableContentTypeDetection: disableContentTypeDetection,
+        ),
+      });
+      tempId = _tdId(sent['id'] ?? (sent['message'] as Map?)?['id']);
+      if (tempId < 0) {
+        throw StateError('sendMessage không trả message id');
+      }
+      channel.markUploadPending(tempId);
+      final uploadFileId = channel.tdFileIdFromMessage(
+        (sent['message'] as Map<String, dynamic>?) ?? sent,
+      );
+      messageId = await _awaitUploadComplete(
+        tempId,
+        report,
+        totalBytes: totalBytes,
+        uploadFileId: uploadFileId,
+      );
+      return messageId;
+    } finally {
+      channel.clearUploadPending(tempId, messageId);
+    }
+  }
+
+  Future<void> _writeSliceToFile({
+    required RandomAccessFile src,
+    required int offset,
+    required int length,
+    required File dest,
+  }) async {
+    await src.setPosition(offset);
+    final out = dest.openWrite();
+    var remaining = length;
+    const bufSize = 1024 * 1024;
+    try {
+      while (remaining > 0) {
+        final toRead = remaining < bufSize ? remaining : bufSize;
+        final chunk = await src.read(toRead);
+        if (chunk.isEmpty) break;
+        out.add(chunk);
+        remaining -= chunk.length;
+      }
+      await out.flush();
+    } finally {
+      await out.close();
+    }
+  }
+
+  Future<void> _runEncryptedUpload(
+    File localVideo,
+    String destVaultPath, {
+    required String origExt,
+    required String origName,
+    required Uint8List masterSecretCopy,
+    required int maxSinglePartBytes,
+    required int chunkPlaintextSize,
+    required ProgressReporter report,
+  }) async {
+    if (!await localVideo.exists()) {
+      throw FileSystemException('File không tồn tại — thử chọn lại', localVideo.path);
+    }
+    final stagingDir = await _resolveEncryptedStagingDir();
+    final token = _randomHex16();
+    final stagingFile = File(p.join(stagingDir.path, 'payload_$token.tvenc'));
+    final tempFiles = <File>[stagingFile];
+    final encMeta = VaultEncryptionMeta(origExt: origExt);
+    channel.markUploadPath(destVaultPath);
+    try {
+      final attemptMasterCopy = Uint8List.fromList(masterSecretCopy);
+      try {
+        await TvencCipher.encryptFile(
+          source: localVideo,
+          dest: stagingFile,
+          originChatId: chatId,
+          masterSecret: attemptMasterCopy,
+          meta: TvencEmbeddedMeta(
+            originalName: origName,
+            mimeType: _mimeTypeForExtension(origExt),
+          ),
+          chunkPlaintextSize: chunkPlaintextSize,
+          onProgress: (processed, total) {
+            if (total > 0) {
+              report(
+                (processed / total).clamp(0, 1) * 0.25,
+                bytesDone: processed,
+                bytesTotal: total,
+              );
+            }
+          },
+        );
+      } finally {
+        attemptMasterCopy.fillRange(0, attemptMasterCopy.length, 0);
+      }
+
+      final encryptedSize = await stagingFile.length();
+      final encryptedSha = await _sha256Of(stagingFile);
+      int manifestMsgId;
+
+      if (encryptedSize <= maxSinglePartBytes) {
+        final entry = VaultEntry(
+          messageId: 0,
+          path: destVaultPath,
+          size: encryptedSize,
+          sha256: encryptedSha,
+          mtime: DateTime.now().toUtc(),
+          enc: encMeta,
+        );
+        manifestMsgId = await _sendAndAwaitDocument(
+          file: stagingFile,
+          captionText: encodeCaption(entry),
+          totalBytes: encryptedSize,
+          disableContentTypeDetection: true,
+          report: (frac, {int? bytesDone, int? bytesTotal}) {
+            report(
+              0.25 + frac.clamp(0, 1) * 0.75,
+              bytesDone: bytesDone,
+              bytesTotal: bytesTotal,
+            );
+          },
+        );
+      } else {
+        final parts = <VaultFilePart>[];
+        final raf = await stagingFile.open(mode: FileMode.read);
+        try {
+          var offset = 0;
+          var partIndex = 0;
+          while (offset < encryptedSize) {
+            final partSize = (encryptedSize - offset) > maxSinglePartBytes
+                ? maxSinglePartBytes
+                : (encryptedSize - offset);
+            final shardToken = _randomHex16();
+            final shardFile = File(
+              p.join(stagingDir.path, 'payload_${shardToken}_p$partIndex.tvenc'),
+            );
+            tempFiles.add(shardFile);
+            await _writeSliceToFile(
+              src: raf,
+              offset: offset,
+              length: partSize,
+              dest: shardFile,
+            );
+            final partOffset = offset;
+            final shardMsgId = await _sendAndAwaitDocument(
+              file: shardFile,
+              captionText: encodePartCaption(0, partIndex),
+              totalBytes: partSize,
+              disableContentTypeDetection: true,
+              report: (frac, {int? bytesDone, int? bytesTotal}) {
+                if (encryptedSize > 0) {
+                  final overall =
+                      (partOffset + (frac.clamp(0, 1) * partSize)).round();
+                  report(
+                    0.25 + (overall / encryptedSize).clamp(0, 1) * 0.70,
+                    bytesDone: overall,
+                    bytesTotal: encryptedSize,
+                  );
+                }
+              },
+            );
+            parts.add(VaultFilePart(
+              messageId: shardMsgId,
+              offset: offset,
+              size: partSize,
+            ));
+            if (await shardFile.exists()) {
+              await shardFile.delete();
+            }
+            offset += partSize;
+            partIndex++;
+          }
+        } finally {
+          await raf.close();
+        }
+
+        final manifestPlaceholder = File(
+          p.join(stagingDir.path, 'payload_${_randomHex16()}.tvenc'),
+        );
+        tempFiles.add(manifestPlaceholder);
+        await manifestPlaceholder.writeAsBytes(const <int>[0]);
+        final entry = VaultEntry(
+          messageId: 0,
+          path: destVaultPath,
+          size: encryptedSize,
+          sha256: encryptedSha,
+          mtime: DateTime.now().toUtc(),
+          parts: parts,
+          enc: encMeta,
+        );
+        manifestMsgId = await _sendAndAwaitDocument(
+          file: manifestPlaceholder,
+          captionText: encodeCaption(entry),
+          totalBytes: 1,
+          disableContentTypeDetection: true,
+          report: (frac, {int? bytesDone, int? bytesTotal}) {
+            report(
+              0.95 + frac.clamp(0, 1) * 0.05,
+              bytesDone: encryptedSize,
+              bytesTotal: encryptedSize,
+            );
+          },
+        );
+      }
+
+      final msg = await td.send({
+        '@type': 'getMessage',
+        'chat_id': chatId,
+        'message_id': manifestMsgId,
+      });
+      final indexed = channel.entryFromMessage(msg);
+      if (indexed != null) {
+        await db.upsert(indexed);
+        channel.changes.add(null);
+      }
+      report(1, bytesDone: encryptedSize, bytesTotal: encryptedSize);
+    } finally {
+      channel.clearUploadPath(destVaultPath);
+      for (final f in tempFiles) {
+        try {
+          if (await f.exists()) {
+            await f.delete();
+          }
+        } catch (_) {}
+      }
+    }
   }
 
   Future<void> _runUpload(File local, String destPath, ProgressReporter report) async {

@@ -42,6 +42,7 @@ String encodeCaption(VaultEntry e) {
       'sha256': e.sha256,
       'mtime': e.mtime.toUtc().toIso8601String(),
       'parts': parts.map((p) => p.toJson()).toList(),
+      if (e.enc != null) 'enc': e.enc!.toJson(),
     });
   }
 
@@ -51,6 +52,15 @@ String encodeCaption(VaultEntry e) {
     'size': e.size,
     'sha256': e.sha256,
     'mtime': e.mtime.toUtc().toIso8601String(),
+    if (e.enc != null) 'enc': e.enc!.toJson(),
+  });
+}
+
+String encodePartCaption(int manifestMessageId, int partIndex) {
+  return jsonEncode({
+    'v': captionVersionV2,
+    'partOf': manifestMessageId,
+    'index': partIndex,
   });
 }
 
@@ -90,6 +100,7 @@ VaultEntry? decodeCaption(int messageId, String caption) {
   final shaRaw = m['sha256'];
   final tagsRaw = m['tags'];
   final parts = v == captionVersionV2 ? normalizeParts(m['parts']) : null;
+  final enc = VaultEncryptionMeta.tryFromJson(m['enc']);
 
   return VaultEntry(
     messageId: messageId,
@@ -99,5 +110,6 @@ VaultEntry? decodeCaption(int messageId, String caption) {
     mtime: mtime.toUtc(),
     tags: tagsRaw is List ? tagsRaw.whereType<String>().toList() : const [],
     parts: parts,
+    enc: enc,
   );
 }

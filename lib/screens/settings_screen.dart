@@ -7,6 +7,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../providers/app_settings_provider.dart';
 import '../providers/app_update_provider.dart';
 import '../providers/session_provider.dart';
+import '../services/crypto/tvenc_key_service.dart';
 import '../services/save_as_access.dart';
 import '../settings/app_settings.dart';
 import '../theme/crawler_theme.dart';
@@ -15,16 +16,21 @@ import '../update/github_release_config.dart';
 import '../widgets/app_breakpoints.dart';
 import '../widgets/app_ui_components.dart';
 import '../widgets/app_update_modal.dart';
+import '../widgets/crypto/vault_passphrase_dialog.dart';
 import '../widgets/theme_card_picker.dart';
 
 class SettingsScreen extends StatefulWidget {
   final bool showAppBar;
   final bool showHeader;
+  final TvencKeyService? keyService;
+  final int? primaryChatId;
 
   const SettingsScreen({
     super.key,
     this.showAppBar = true,
     this.showHeader = true,
+    this.keyService,
+    this.primaryChatId,
   });
 
   @override
@@ -36,6 +42,62 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String? _saveAsDir;
   bool _paletteExpanded = false;
   bool _tabsExpanded = false;
+  bool? _tvencUnlocked;
+
+  TvencKeyService? _resolveKeyService() {
+    if (widget.keyService != null) return widget.keyService;
+    try {
+      return context.read<TvencKeyService?>();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _loadTvencStatus() async {
+    final ks = _resolveKeyService();
+    if (ks == null) return;
+    final hasPass = await ks.hasSavedPassphrase();
+    if (mounted) {
+      setState(() => _tvencUnlocked = hasPass);
+    }
+  }
+
+  Future<void> _configureTvencPassphrase(
+    TvencKeyService keyService,
+    SessionProvider session,
+    Map<String, String> s,
+  ) async {
+    final chatId = widget.primaryChatId ?? session.activeVaultChatId ?? 0;
+    final saved = await showConfigureVaultPassphraseDialog(
+      context,
+      keyService: keyService,
+      primaryChatId: chatId,
+      isUpdate: _tvencUnlocked == true,
+    );
+    if (!mounted || !saved) return;
+    setState(() => _tvencUnlocked = true);
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        content: Text(s['tvenc_settings_saved_snack']!),
+      ),
+    );
+  }
+
+  Future<void> _lockTvencDevice(
+    TvencKeyService keyService,
+    Map<String, String> s,
+  ) async {
+    await keyService.lockDevice();
+    if (!mounted) return;
+    setState(() => _tvencUnlocked = false);
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        content: Text(s['tvenc_settings_locked_snack']!),
+      ),
+    );
+  }
 
   IconData _tabIcon(String id) => switch (id) {
         AppTabSettings.tabVault => Icons.home_outlined,
@@ -78,6 +140,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void initState() {
     super.initState();
     _loadDbSettings();
+    _loadTvencStatus();
   }
 
   Future<void> _loadDbSettings() async {
@@ -358,6 +421,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final hiddenTabs = AppTabSettings.allTabIds
         .where((id) => !visibleTabs.contains(id))
         .toList();
+    final keyService = _resolveKeyService();
+    final tvencUnlocked = _tvencUnlocked ?? false;
 
     final listView = ListView(
       padding: pagePad.copyWith(bottom: pagePad.bottom + 24),
@@ -992,6 +1057,91 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ),
               const SizedBox(height: 14),
+
+              // 2b. Encrypted Video Security (TVENC1) section
+              if (keyService != null) ...[
+                AppSurfaceCard(
+                  icon: Icons.enhanced_encryption_outlined,
+                  title: s['tvenc_settings_title']!,
+                  padding: const EdgeInsets.all(12),
+                  child: _SettingsGroupBox(
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    tvencUnlocked
+                                        ? s['tvenc_settings_status_unlocked']!
+                                        : s['tvenc_settings_status_locked']!,
+                                    style: theme.textTheme.bodyMedium?.copyWith(
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                AppStatusBadge(
+                                  label: tvencUnlocked
+                                      ? s['tvenc_settings_badge_unlocked']!
+                                      : s['tvenc_settings_badge_locked']!,
+                                  backgroundColor: tvencUnlocked
+                                      ? cs.primary.withValues(alpha: 0.14)
+                                      : cs.surfaceContainerHighest,
+                                  foregroundColor: tvencUnlocked
+                                      ? cs.primary
+                                      : cs.onSurfaceVariant,
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 12),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: [
+                                FilledButton.tonalIcon(
+                                  key: const ValueKey<String>(
+                                    'settings_tvenc_configure_btn',
+                                  ),
+                                  onPressed: () => _configureTvencPassphrase(
+                                    keyService,
+                                    session,
+                                    s,
+                                  ),
+                                  icon: const Icon(
+                                    Icons.key_outlined,
+                                    size: 18,
+                                  ),
+                                  label: Text(
+                                    s['tvenc_settings_configure_btn']!,
+                                  ),
+                                ),
+                                TextButton.icon(
+                                  key: const ValueKey<String>(
+                                    'settings_tvenc_lock_btn',
+                                  ),
+                                  onPressed: tvencUnlocked
+                                      ? () => _lockTvencDevice(keyService, s)
+                                      : null,
+                                  icon: const Icon(
+                                    Icons.lock_outline_rounded,
+                                    size: 18,
+                                  ),
+                                  label: Text(s['tvenc_settings_lock_btn']!),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 14),
+              ],
 
               // 3. Account section
               AppSurfaceCard(

@@ -6,7 +6,9 @@ import 'package:provider/provider.dart';
 import '../models/vault_entry.dart';
 import '../models/vault_tree.dart';
 import '../providers/app_settings_provider.dart';
+import '../providers/session_provider.dart';
 import '../services/cover_cache_service.dart';
+import '../services/offline_download_service.dart';
 import '../utils/cover_picker.dart';
 import '../utils/trash.dart';
 import 'app_breakpoints.dart';
@@ -18,9 +20,21 @@ import 'vault_menu_items.dart';
 
 String formatMtime(DateTime dt) => DateFormat.yMMMd().format(dt.toLocal());
 
+bool _isEntryPinnedOffline(BuildContext ctx, int messageId) {
+  try {
+    final offline = ctx.read<OfflineDownloadService>();
+    final chatId = ctx.read<SessionProvider>().activeVaultChatId;
+    if (chatId == null) return false;
+    return offline.isPinned(chatId, messageId);
+  } catch (_) {
+    return false;
+  }
+}
+
 List<PopupMenuEntry<String>> fileMenuItems({
   required bool inTrash,
   required Map<String, String> labels,
+  bool isPinnedOffline = false,
 }) {
   if (inTrash) {
     return [
@@ -42,6 +56,18 @@ List<PopupMenuEntry<String>> fileMenuItems({
       icon: Icons.visibility_outlined,
       label: labels['action_preview']!,
     ),
+    if (isPinnedOffline && labels.containsKey('action_unpin_offline'))
+      vaultPopupMenuItem(
+        value: 'unpin_offline',
+        icon: Icons.delete_outline_rounded,
+        label: labels['action_unpin_offline']!,
+      )
+    else if (labels.containsKey('action_pin_offline'))
+      vaultPopupMenuItem(
+        value: 'pin_offline',
+        icon: Icons.offline_pin_outlined,
+        label: labels['action_pin_offline']!,
+      ),
     vaultPopupMenuItem(
       value: 'rename',
       icon: Icons.drive_file_rename_outline,
@@ -344,7 +370,7 @@ class VaultFileListRow extends StatelessWidget {
         ),
         child: Center(
           child: DriveFileIcon(
-            name: entry.name,
+            name: entry.displayName,
             isDownloaded: entry.localPath != null,
             size: 22,
           ),
@@ -361,6 +387,7 @@ class VaultFileListRow extends StatelessWidget {
           fileMenuItems(
             inTrash: isInTrash(entry.path),
             labels: ctx.read<AppSettingsProvider>().labels,
+            isPinnedOffline: _isEntryPinnedOffline(ctx, entry.messageId),
           ),
     );
   }
@@ -382,14 +409,24 @@ class VaultFileListRow extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
-              Text(
-                entry.name,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                  color: selected ? cs.onPrimaryContainer : null,
-                ),
+              Row(
+                children: [
+                  Flexible(
+                    child: Text(
+                      entry.displayName,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                        color: selected ? cs.onPrimaryContainer : null,
+                      ),
+                    ),
+                  ),
+                  if (entry.isEncrypted) ...[
+                    const SizedBox(width: 6),
+                    const TvencLockBadge(),
+                  ],
+                ],
               ),
               const SizedBox(height: 2),
               Text(
@@ -423,14 +460,24 @@ class VaultFileListRow extends StatelessWidget {
         const SizedBox(width: 12),
         Expanded(
           flex: 8,
-          child: Text(
-            entry.name,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: theme.textTheme.bodyMedium?.copyWith(
-              fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-              color: selected ? cs.onPrimaryContainer : null,
-            ),
+          child: Row(
+            children: [
+              Flexible(
+                child: Text(
+                  entry.displayName,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                    color: selected ? cs.onPrimaryContainer : null,
+                  ),
+                ),
+              ),
+              if (entry.isEncrypted) ...[
+                const SizedBox(width: 6),
+                const TvencLockBadge(),
+              ],
+            ],
           ),
         ),
         const SizedBox(width: 8),
@@ -728,7 +775,7 @@ class VaultFileGridTile extends StatelessWidget {
     final bg = selected
         ? cs.primaryContainer.withValues(alpha: 0.45)
         : (isDark ? cs.surfaceContainer : cs.surfaceContainerLow);
-    final showImagePreview = isCoverImageFile(entry.name) &&
+    final showImagePreview = isCoverImageFile(entry.displayName) &&
         (entry.localPath != null || (chatId != null && coverService != null));
 
     if (showImagePreview) {
@@ -736,7 +783,7 @@ class VaultFileGridTile extends StatelessWidget {
         color: cs.surfaceContainerHighest.withValues(alpha: 0.6),
         child: Center(
           child: DriveFileIcon(
-            name: entry.name,
+            name: entry.displayName,
             isDownloaded: entry.localPath != null,
             size: 28,
           ),
@@ -789,6 +836,10 @@ class VaultFileGridTile extends StatelessWidget {
                                 fileMenuItems(
                                   inTrash: isInTrash(entry.path),
                                   labels: ctx.read<AppSettingsProvider>().labels,
+                                  isPinnedOffline: _isEntryPinnedOffline(
+                                    ctx,
+                                    entry.messageId,
+                                  ),
                                 ),
                           ),
                         ),
@@ -803,7 +854,7 @@ class VaultFileGridTile extends StatelessWidget {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Text(
-                        entry.name,
+                        entry.displayName,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: theme.textTheme.bodyMedium?.copyWith(
@@ -812,14 +863,24 @@ class VaultFileGridTile extends StatelessWidget {
                         ),
                       ),
                       const SizedBox(height: 2),
-                      Text(
-                        formatSize(entry.size),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          fontSize: 11.5,
-                          color: cs.onSurfaceVariant,
-                        ),
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              formatSize(entry.size),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                fontSize: 11.5,
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                          if (entry.isEncrypted) ...[
+                            const SizedBox(width: 6),
+                            const TvencLockBadge(),
+                          ],
+                        ],
                       ),
                     ],
                   ),
@@ -867,7 +928,7 @@ class VaultFileGridTile extends StatelessWidget {
                         ),
                         child: Center(
                           child: DriveFileIcon(
-                            name: entry.name,
+                            name: entry.displayName,
                             isDownloaded: entry.localPath != null,
                             size: 26,
                           ),
@@ -876,7 +937,7 @@ class VaultFileGridTile extends StatelessWidget {
                     ),
                     const Spacer(),
                     Text(
-                      entry.name,
+                      entry.displayName,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.bodyMedium?.copyWith(
@@ -885,14 +946,24 @@ class VaultFileGridTile extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(height: 2),
-                    Text(
-                      formatSize(entry.size),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        fontSize: 11.5,
-                        color: cs.onSurfaceVariant,
-                      ),
+                    Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            formatSize(entry.size),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              fontSize: 11.5,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                        if (entry.isEncrypted) ...[
+                          const SizedBox(width: 6),
+                          const TvencLockBadge(),
+                        ],
+                      ],
                     ),
                   ],
                 ),
@@ -907,6 +978,10 @@ class VaultFileGridTile extends StatelessWidget {
                       fileMenuItems(
                         inTrash: isInTrash(entry.path),
                         labels: ctx.read<AppSettingsProvider>().labels,
+                        isPinnedOffline: _isEntryPinnedOffline(
+                          ctx,
+                          entry.messageId,
+                        ),
                       ),
                 ),
               ),

@@ -10,6 +10,7 @@ import '../providers/drive_ui_provider.dart';
 import '../providers/session_provider.dart';
 import '../providers/vault_provider.dart';
 import '../services/cover_cache_service.dart';
+import '../services/offline_download_service.dart';
 import '../services/telegram/td_client.dart';
 import '../services/vault_service.dart';
 import '../utils/cover_picker.dart';
@@ -32,6 +33,9 @@ class BrowserScreen extends StatefulWidget {
   final void Function(VaultEntry entry) onPreviewFile;
   final Future<void> Function(VaultEntry entry) onSaveFile;
   final void Function(String folderPath) onSaveFolder;
+  final Future<void> Function(VaultEntry entry)? onPinOffline;
+  final Future<void> Function(VaultEntry entry)? onUnpinOffline;
+  final Future<void> Function(String folderPath)? onPinFolderOffline;
   final VoidCallback onCreateFolderInCurrent;
   final VoidCallback onUploadFiles;
   final VoidCallback onUploadFolder;
@@ -42,6 +46,9 @@ class BrowserScreen extends StatefulWidget {
     required this.onPreviewFile,
     required this.onSaveFile,
     required this.onSaveFolder,
+    this.onPinOffline,
+    this.onUnpinOffline,
+    this.onPinFolderOffline,
     required this.onCreateFolderInCurrent,
     required this.onUploadFiles,
     required this.onUploadFolder,
@@ -144,15 +151,36 @@ class _BrowserScreenState extends State<BrowserScreen> {
     }
     final targets = _targetsForAction(entry, vp, ui);
     final inTrash = targets.every((e) => isInTrash(e.path));
+    bool allPinned = false;
+    try {
+      final offline = context.read<OfflineDownloadService>();
+      final chatId = context.read<SessionProvider>().activeVaultChatId;
+      if (chatId != null && targets.isNotEmpty) {
+        allPinned = targets.every((e) => offline.isPinned(chatId, e.messageId));
+      }
+    } catch (_) {}
     final action = await showVaultFileContextMenu(
       context,
       globalPosition: details.globalPosition,
       inTrash: inTrash,
       selectionCount: targets.length,
+      isPinnedOffline: allPinned,
     );
     if (action == null || !context.mounted) return;
     try {
       switch (action) {
+        case VaultFileContextAction.pinOffline:
+          if (widget.onPinOffline != null) {
+            for (final e in targets) {
+              await widget.onPinOffline!(e);
+            }
+          }
+        case VaultFileContextAction.unpinOffline:
+          if (widget.onUnpinOffline != null) {
+            for (final e in targets) {
+              await widget.onUnpinOffline!(e);
+            }
+          }
         case VaultFileContextAction.download:
           for (final e in targets) {
             await widget.onSaveFile(e);
@@ -254,6 +282,10 @@ class _BrowserScreenState extends State<BrowserScreen> {
           await _deleteFiles(context, [e]);
         case 'preview':
           widget.onPreviewFile(e);
+        case 'pin_offline':
+          if (widget.onPinOffline != null) await widget.onPinOffline!(e);
+        case 'unpin_offline':
+          if (widget.onUnpinOffline != null) await widget.onUnpinOffline!(e);
         case 'save':
           await widget.onSaveFile(e);
       }
@@ -313,6 +345,10 @@ class _BrowserScreenState extends State<BrowserScreen> {
           }
         case 'save':
           widget.onSaveFolder(folderPath);
+        case 'pin_folder_offline':
+          if (widget.onPinFolderOffline != null) {
+            await widget.onPinFolderOffline!(folderPath);
+          }
       }
       if (mounted) {
         ui.clearSelection();
@@ -348,6 +384,12 @@ class _BrowserScreenState extends State<BrowserScreen> {
                 icon: Icons.download_outlined,
                 label: s['action_save_folder']!,
               ),
+              if (widget.onPinFolderOffline != null)
+                vaultPopupMenuItem(
+                  value: 'pin_folder_offline',
+                  icon: Icons.offline_pin_outlined,
+                  label: s['action_pin_folder_offline']!,
+                ),
               vaultPopupMenuItem(
                 value: 'tags',
                 icon: Icons.label_outline,

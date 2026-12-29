@@ -5,6 +5,7 @@ import '../providers/app_settings_provider.dart';
 import '../providers/drive_ui_provider.dart';
 import '../providers/session_provider.dart';
 import '../providers/vault_provider.dart';
+import '../services/offline_download_service.dart';
 import '../services/telegram/channel_service.dart';
 import '../utils/trash.dart';
 import 'account_footer.dart';
@@ -30,6 +31,11 @@ class DriveSidebar extends StatelessWidget {
     final vp = context.watch<VaultProvider>();
     final session = context.read<SessionProvider>();
     final settings = context.watch<AppSettingsProvider>();
+    OfflineDownloadService? offlineService;
+    try {
+      offlineService = context.watch<OfflineDownloadService>();
+    } catch (_) {}
+    final offlineCount = offlineService?.items.length ?? 0;
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final s = settings.labels;
@@ -153,6 +159,22 @@ class DriveSidebar extends StatelessWidget {
                     ui.clearSearch();
                     ui.clearSelection();
                     ui.setSection(DriveSection.transfers);
+                    _closeDrawerIfOpen(context);
+                  },
+                ),
+                _NavTile(
+                  icon: Icons.offline_pin_outlined,
+                  selectedIcon: Icons.offline_pin_rounded,
+                  label: s['nav_downloads']!,
+                  selected: ui.section == DriveSection.downloads &&
+                      !ui.isSearching,
+                  trailing: offlineCount > 0
+                      ? Badge(label: Text('$offlineCount'))
+                      : null,
+                  onTap: () {
+                    ui.clearSearch();
+                    ui.clearSelection();
+                    ui.setSection(DriveSection.downloads);
                     _closeDrawerIfOpen(context);
                   },
                 ),

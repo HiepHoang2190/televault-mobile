@@ -7,10 +7,13 @@ import 'package:path/path.dart' as p;
 import '../models/vault_entry.dart';
 import '../utils/entry_name.dart';
 import '../utils/version_archive.dart';
+import 'crypto/tvenc_format.dart';
 import 'index_db.dart';
 import 'save_as_access.dart';
 import 'transfer_service.dart';
 import 'vault_service.dart';
+
+enum EncryptedExportMode { decryptedOriginal, rawEncryptedBackup }
 
 class FolderExportResult {
   final int saved;
@@ -126,6 +129,64 @@ Future<String> copyToSaveAsRelative({
       'Không ghi được ra "$saveAsDir". '
       'Trên macOS hãy chọn lại thư mục Save as trong Cài đặt (ổ ngoài cần chọn qua hộp thoại).',
     );
+  }
+}
+
+/// Tải (nếu cần) rồi xuất video mã hoá `.tvenc` ra thư mục Save as.
+///
+/// - [EncryptedExportMode.decryptedOriginal]: giải mã ra file tạm `.part` rồi
+///   sao chép sang thư mục đích với tên gốc (`entry.displayName`), xoá file tạm
+///   trong `finally`.
+/// - [EncryptedExportMode.rawEncryptedBackup]: sao chép nguyên bản `.tvenc`.
+Future<String?> exportEncryptedVaultEntry({
+  required IndexDb db,
+  required VaultService vault,
+  required VaultEntry entry,
+  required EncryptedExportMode mode,
+  Uint8List? fileAesKey,
+  void Function(TransferTask task, Future<void> done)? onDownloading,
+}) async {
+  final target = await resolveSaveAsDirectory(db);
+  if (target == null) return null;
+
+  final localPath =
+      await _ensureLocalPath(vault, entry, onDownloading: onDownloading);
+  if (mode == EncryptedExportMode.rawEncryptedBackup) {
+    return copyToSaveAsRelative(
+      localPath: localPath,
+      saveAsDir: target.dir,
+      relativePath: entry.name,
+      bookmark: target.bookmark,
+    );
+  }
+
+  if (fileAesKey == null) {
+    throw ArgumentError.notNull('fileAesKey');
+  }
+
+  final tempDir = await Directory.systemTemp.createTemp('televault_export_');
+  final tempPart = File(p.join(tempDir.path, 'decrypted.part'));
+  try {
+    await TvencCipher.decryptToFile(
+      encryptedSource: File(localPath),
+      plainDest: tempPart,
+      fileAesKey: fileAesKey,
+    );
+    return await copyToSaveAsRelative(
+      localPath: tempPart.path,
+      saveAsDir: target.dir,
+      relativePath: entry.displayName,
+      bookmark: target.bookmark,
+    );
+  } finally {
+    try {
+      if (await tempPart.exists()) {
+        await tempPart.delete();
+      }
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    } catch (_) {}
   }
 }
 

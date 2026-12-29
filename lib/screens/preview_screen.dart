@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -8,8 +9,14 @@ import 'package:pdfx/pdfx.dart';
 import 'package:provider/provider.dart';
 import 'package:share_plus/share_plus.dart';
 
-import '../providers/app_settings_provider.dart';
+import '../models/reading_progress.dart';
 import '../models/vault_entry.dart';
+import '../providers/app_settings_provider.dart';
+import '../services/index_db.dart';
+import '../utils/file_viewer_kind.dart';
+import 'readers/cbz_reader_screen.dart';
+import 'readers/ebook_reader_screen.dart';
+import 'readers/video_player_screen.dart';
 
 enum PreviewKind { image, text, pdf, video, other }
 
@@ -34,7 +41,16 @@ bool isDirectPreviewable(String name) {
 class PreviewScreen extends StatefulWidget {
   final VaultEntry entry;
   final String localPath;
-  const PreviewScreen({super.key, required this.entry, required this.localPath});
+  final int? chatId;
+  final IndexDb? progressDb;
+
+  const PreviewScreen({
+    super.key,
+    required this.entry,
+    required this.localPath,
+    this.chatId,
+    this.progressDb,
+  });
 
   @override
   State<PreviewScreen> createState() => _PreviewScreenState();
@@ -46,9 +62,20 @@ class _PreviewScreenState extends State<PreviewScreen> {
   PdfControllerPinch? _pdf;
   Future<String>? _textContent;
 
+  bool get _hasProgressTracking =>
+      widget.chatId != null && widget.progressDb != null;
+
   @override
   void initState() {
     super.initState();
+    final viewerKind = viewerKindOf(widget.entry.name);
+    if (_hasProgressTracking &&
+        (viewerKind == ViewerKind.comic ||
+            viewerKind == ViewerKind.ebook ||
+            viewerKind == ViewerKind.video)) {
+      return;
+    }
+
     switch (previewKindOf(widget.entry.name)) {
       case PreviewKind.video:
         MediaKit.ensureInitialized();
@@ -70,8 +97,55 @@ class _PreviewScreenState extends State<PreviewScreen> {
     super.dispose();
   }
 
+  void _onPdfPageChanged(int page) {
+    final chatId = widget.chatId;
+    final progressDb = widget.progressDb;
+    if (chatId == null || progressDb == null) return;
+    final totalPages = _pdf?.pagesCount ?? 0;
+    final progress = ReadingProgress.compute(
+      chatId: chatId,
+      messageId: widget.entry.messageId,
+      kind: ViewerKind.pdf,
+      positionInt: (page - 1).clamp(0, totalPages > 0 ? totalPages - 1 : page),
+      totalInt: totalPages,
+    );
+    unawaited(progressDb.upsertReadingProgress(progress));
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (_hasProgressTracking) {
+      final viewerKind = viewerKindOf(widget.entry.name);
+      switch (viewerKind) {
+        case ViewerKind.comic:
+          return CbzReaderScreen(
+            chatId: widget.chatId!,
+            entry: widget.entry,
+            localPath: widget.localPath,
+            progressDb: widget.progressDb!,
+          );
+        case ViewerKind.ebook:
+          return EbookReaderScreen(
+            chatId: widget.chatId!,
+            entry: widget.entry,
+            localPath: widget.localPath,
+            progressDb: widget.progressDb!,
+          );
+        case ViewerKind.video:
+          return VideoPlayerScreen(
+            chatId: widget.chatId!,
+            entry: widget.entry,
+            mediaUri: 'file://${widget.localPath}',
+            progressDb: widget.progressDb!,
+          );
+        case ViewerKind.pdf:
+        case ViewerKind.image:
+        case ViewerKind.text:
+        case ViewerKind.other:
+          break;
+      }
+    }
+
     final kind = previewKindOf(widget.entry.name);
     final settings = context.watch<AppSettingsProvider>();
     return Scaffold(
@@ -113,7 +187,10 @@ class _PreviewScreenState extends State<PreviewScreen> {
               );
             },
           ),
-        PreviewKind.pdf => PdfViewPinch(controller: _pdf!),
+        PreviewKind.pdf => PdfViewPinch(
+            controller: _pdf!,
+            onPageChanged: _hasProgressTracking ? _onPdfPageChanged : null,
+          ),
         PreviewKind.video => Video(controller: _video!),
         PreviewKind.other => Center(
             child: Column(mainAxisSize: MainAxisSize.min, children: [

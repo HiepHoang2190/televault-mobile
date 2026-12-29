@@ -3,7 +3,9 @@ import 'dart:convert';
 import 'package:sqflite/sqflite.dart';
 
 import '../models/caption_codec.dart';
+import '../models/offline_file_record.dart';
 import '../models/pending_transfer.dart';
+import '../models/reading_progress.dart';
 import '../models/vault_entry.dart';
 import 'transfer_service.dart';
 import '../settings/app_settings.dart';
@@ -45,7 +47,7 @@ class IndexDb {
   static Future<IndexDb> open(DatabaseFactory factory, String path) async {
     final db = await factory.openDatabase(path,
         options: OpenDatabaseOptions(
-          version: 4,
+          version: 5,
           onCreate: (db, _) async {
             await _createSchema(db);
           },
@@ -76,6 +78,9 @@ class IndexDb {
             }
             if (oldVersion < 4) {
               await db.execute('ALTER TABLE files ADD COLUMN parts TEXT');
+            }
+            if (oldVersion < 5) {
+              await _createV5Schema(db);
             }
           },
         ));
@@ -128,6 +133,37 @@ class IndexDb {
                 size INTEGER NOT NULL DEFAULT 0,
                 error TEXT,
                 created_at TEXT NOT NULL
+              )''');
+    await _createV5Schema(db);
+  }
+
+  static Future<void> _createV5Schema(Database db) async {
+    await db.execute('''
+              CREATE TABLE IF NOT EXISTS offline_files(
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                vault_title TEXT NOT NULL,
+                vault_path TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                offline_path TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                is_encrypted INTEGER NOT NULL DEFAULT 0,
+                downloaded_at TEXT NOT NULL,
+                PRIMARY KEY(chat_id, message_id)
+              )''');
+    await db.execute('''
+              CREATE TABLE IF NOT EXISTS reading_progress(
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                position_int INTEGER NOT NULL DEFAULT 0,
+                secondary_int INTEGER NOT NULL DEFAULT 0,
+                total_int INTEGER NOT NULL DEFAULT 0,
+                progress_fraction REAL NOT NULL DEFAULT 0.0,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(chat_id, message_id)
               )''');
   }
 
@@ -958,5 +994,172 @@ class IndexDb {
       error: r['error'] as String?,
       createdAt: DateTime.parse(r['created_at'] as String),
     );
+  }
+
+  /// Inserts or replaces an offline file metadata record keyed by `(chatId, messageId)`.
+  Future<void> upsertOfflineFile(OfflineFileRecord record) async {
+    await _db.insert(
+      'offline_files',
+      record.toMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  /// Returns the offline file metadata for `(chatId, messageId)`, or null if not pinned offline.
+  Future<OfflineFileRecord?> getOfflineFile(int chatId, int messageId) async {
+    final rows = await _db.query(
+      'offline_files',
+      where: 'chat_id = ? AND message_id = ?',
+      whereArgs: [chatId, messageId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return OfflineFileRecord.fromMap(rows.first);
+  }
+
+  /// Lists all offline files joined with optional reading progress, newest activity first.
+  Future<List<OfflineFileWithProgress>> listOfflineFilesWithProgress() async {
+    final rows = await _db.rawQuery('''
+      SELECT
+        of.chat_id AS of_chat_id,
+        of.message_id AS of_message_id,
+        of.vault_title AS of_vault_title,
+        of.vault_path AS of_vault_path,
+        of.display_name AS of_display_name,
+        of.offline_path AS of_offline_path,
+        of.size AS of_size,
+        of.sha256 AS of_sha256,
+        of.kind AS of_kind,
+        of.is_encrypted AS of_is_encrypted,
+        of.downloaded_at AS of_downloaded_at,
+        rp.kind AS rp_kind,
+        rp.position_int AS rp_position_int,
+        rp.secondary_int AS rp_secondary_int,
+        rp.total_int AS rp_total_int,
+        rp.progress_fraction AS rp_progress_fraction,
+        rp.updated_at AS rp_updated_at
+      FROM offline_files of
+      LEFT JOIN reading_progress rp
+        ON rp.chat_id = of.chat_id AND rp.message_id = of.message_id
+      ORDER BY COALESCE(rp.updated_at, of.downloaded_at) DESC
+    ''');
+
+    return rows.map((r) {
+      final chatId = r['of_chat_id'];
+      final messageId = r['of_message_id'];
+      final file = OfflineFileRecord.fromMap({
+        'chat_id': chatId,
+        'message_id': messageId,
+        'vault_title': r['of_vault_title'],
+        'vault_path': r['of_vault_path'],
+        'display_name': r['of_display_name'],
+        'offline_path': r['of_offline_path'],
+        'size': r['of_size'],
+        'sha256': r['of_sha256'],
+        'kind': r['of_kind'],
+        'is_encrypted': r['of_is_encrypted'],
+        'downloaded_at': r['of_downloaded_at'],
+      });
+      final updatedAt = r['rp_updated_at'];
+      final progress = updatedAt == null
+          ? null
+          : ReadingProgress.fromMap({
+              'chat_id': chatId,
+              'message_id': messageId,
+              'kind': r['rp_kind'],
+              'position_int': r['rp_position_int'],
+              'secondary_int': r['rp_secondary_int'],
+              'total_int': r['rp_total_int'],
+              'progress_fraction': r['rp_progress_fraction'],
+              'updated_at': updatedAt,
+            });
+      return OfflineFileWithProgress(file: file, progress: progress);
+    }).toList();
+  }
+
+  /// Removes an offline file row while preserving any saved reading progress.
+  Future<void> removeOfflineFileRecord(int chatId, int messageId) async {
+    await _db.delete(
+      'offline_files',
+      where: 'chat_id = ? AND message_id = ?',
+      whereArgs: [chatId, messageId],
+    );
+  }
+
+  /// Returns the total byte size across all currently pinned offline files.
+  Future<int> totalOfflineBytes() async {
+    final total = Sqflite.firstIntValue(
+      await _db.rawQuery('SELECT COALESCE(SUM(size), 0) FROM offline_files'),
+    );
+    return total ?? 0;
+  }
+
+  /// Inserts or replaces reading/playback progress for `(chatId, messageId)`.
+  Future<void> upsertReadingProgress(ReadingProgress progress) async {
+    await _db.insert(
+      'reading_progress',
+      progress.toMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  /// Returns saved reading/playback progress for `(chatId, messageId)`, if any.
+  Future<ReadingProgress?> getReadingProgress(int chatId, int messageId) async {
+    final rows = await _db.query(
+      'reading_progress',
+      where: 'chat_id = ? AND message_id = ?',
+      whereArgs: [chatId, messageId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return ReadingProgress.fromMap(rows.first);
+  }
+
+  /// Returns the persisted reader preferences, defaulting to 16.0pt and system theme.
+  Future<ReaderPreferences> getReaderPreferences() async {
+    final rows = await _db.query(
+      'kv',
+      where: 'key IN (?, ?)',
+      whereArgs: ['reader_font_size', 'reader_surface_theme'],
+    );
+    var fontSize = ReaderPreferences.defaultFontSize;
+    var theme = ReaderSurfaceTheme.system;
+    for (final row in rows) {
+      final key = row['key'] as String;
+      final value = row['value'] as String;
+      if (key == 'reader_font_size') {
+        final parsed = double.tryParse(value);
+        if (parsed != null && parsed.isFinite) {
+          fontSize = parsed
+              .clamp(
+                ReaderPreferences.minFontSize,
+                ReaderPreferences.maxFontSize,
+              )
+              .toDouble();
+        }
+      } else if (key == 'reader_surface_theme') {
+        theme = parseReaderSurfaceTheme(value);
+      }
+    }
+    return ReaderPreferences(fontSize: fontSize, theme: theme);
+  }
+
+  /// Persists reader font size (clamped) and surface theme into `kv`.
+  Future<void> setReaderPreferences(ReaderPreferences prefs) async {
+    final clampedSize = prefs.fontSize
+        .clamp(ReaderPreferences.minFontSize, ReaderPreferences.maxFontSize)
+        .toDouble();
+    await _db.transaction((tx) async {
+      await tx.insert(
+        'kv',
+        {'key': 'reader_font_size', 'value': '$clampedSize'},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      await tx.insert(
+        'kv',
+        {'key': 'reader_surface_theme', 'value': prefs.theme.name},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    });
   }
 }
