@@ -6,6 +6,7 @@ import 'package:televault/models/video_player_preferences.dart';
 import 'package:televault/providers/app_settings_provider.dart';
 import 'package:televault/services/index_db.dart';
 import 'package:televault/settings/app_settings.dart';
+import 'package:televault/theme/crawler_theme.dart';
 import 'package:televault/widgets/readers/pro_video_controls_overlay.dart';
 
 import '../helpers/test_db.dart';
@@ -107,14 +108,29 @@ void main() {
       expect(defaults.fitMode, VideoFitMode.contain);
 
       final custom = defaults.copyWith(
-        brightnessGesture: true,
-        volumeGesture: true,
+        holdAction: VideoHoldGestureAction.speed2x,
+        doubleTapAction: VideoDoubleTapAction.togglePlayPause,
+        leftSwipeAction: VideoVerticalSwipeAction.volume,
+        rightSwipeAction: VideoVerticalSwipeAction.brightness,
         seekStepSeconds: 15,
         playbackSpeed: 1.5,
         fitMode: VideoFitMode.cover,
       );
       await db.setVideoPlayerPreferences(custom);
       expect(await db.getVideoPlayerPreferences(), custom);
+
+      // Legacy bool JSON backward compatibility.
+      final legacy = VideoPlayerPreferences.fromJson(const {
+        'brightnessGesture': true,
+        'volumeGesture': false,
+        'seekGesture': false,
+        'doubleTapSeek': true,
+      });
+      expect(legacy.effectiveLeftSwipeAction, VideoVerticalSwipeAction.brightness);
+      expect(legacy.effectiveRightSwipeAction, VideoVerticalSwipeAction.off);
+      expect(legacy.effectiveHorizontalSwipeAction, VideoHorizontalSwipeAction.off);
+      expect(legacy.effectiveDoubleTapAction, VideoDoubleTapAction.seek);
+      expect(legacy.holdAction, VideoHoldGestureAction.togglePlayPause);
     } finally {
       await db.close();
       await deleteTestDb(dbPath);
@@ -177,12 +193,22 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('video-pro-settings-btn')));
       await tester.pumpAndSettle();
 
-      await tester.tap(
-        find.byKey(const ValueKey('video-pro-switch-brightness')),
-      );
-      await tester.pump();
-      await tester.tap(find.byKey(const ValueKey('video-pro-switch-volume')));
-      await tester.pump();
+      // Select Brightness for left swipe via dropdown
+      final leftDd = find.byKey(const ValueKey('video-pro-gesture-left-swipe'));
+      await tester.ensureVisible(leftDd);
+      await tester.tap(leftDd);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Ánh sáng').last);
+      await tester.pumpAndSettle();
+
+      // Select Volume for right swipe via dropdown
+      final rightDd = find.byKey(const ValueKey('video-pro-gesture-right-swipe'));
+      await tester.ensureVisible(rightDd);
+      await tester.tap(rightDd);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Âm lượng').last);
+      await tester.pumpAndSettle();
+
       final speedChip = find.byKey(const ValueKey('video-pro-speed-1.5'));
       await tester.ensureVisible(speedChip);
       await tester.tap(speedChip);
@@ -272,6 +298,197 @@ void main() {
           reason: 'Overflow at $size with 1.2x text scale',
         );
       }
+    },
+  );
+
+  testWidgets(
+    'settings sheet inherits active light and dark app themes instead of forcing dark',
+    (tester) async {
+      for (final scheme in [
+        CrawlerTheme.lightColorScheme,
+        CrawlerTheme.darkColorScheme,
+      ]) {
+        final settings = AppSettingsProvider()..setLocale(AppLocale.vi);
+        await tester.pumpWidget(
+          ChangeNotifierProvider<AppSettingsProvider>.value(
+            value: settings,
+            child: MaterialApp(
+              key: ValueKey(scheme.brightness),
+              theme: ThemeData(colorScheme: scheme, useMaterial3: true),
+              home: Scaffold(
+                backgroundColor: Colors.black,
+                body: ProVideoControlsOverlay(
+                  title: 'ThemeTest.mp4',
+                  state: const ProVideoPlaybackState(
+                    playing: true,
+                    buffering: false,
+                    position: Duration.zero,
+                    duration: Duration(minutes: 2),
+                    buffered: Duration.zero,
+                    volume: 50,
+                    speed: 1.0,
+                  ),
+                  preferences: const VideoPlayerPreferences(),
+                  onBack: () {},
+                  onTogglePlay: () {},
+                  onSeek: (_) {},
+                  onVolumeChange: (_) {},
+                  onSpeedChange: (_) {},
+                  onPreferencesChanged: (_) {},
+                  onSelectAudioTrack: (_) {},
+                  onSelectSubtitleTrack: (_) {},
+                  onToggleOrientation: () {},
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        await tester.tap(find.byKey(const ValueKey('video-pro-settings-btn')));
+        await tester.pumpAndSettle();
+
+        final sheetCtx = tester.element(
+          find.byKey(const ValueKey('video-pro-gesture-hold')),
+        );
+        final sheetTheme = Theme.of(sheetCtx);
+        expect(sheetTheme.brightness, scheme.brightness);
+        expect(sheetTheme.colorScheme.surface, scheme.surface);
+
+        final sheet = tester.widget<BottomSheet>(find.byType(BottomSheet));
+        expect(sheet.backgroundColor, scheme.surface);
+
+        Navigator.of(sheetCtx).pop();
+        await tester.pumpAndSettle();
+      }
+    },
+  );
+
+  testWidgets(
+    'horizontal scrub shows bottom timeline strip with delta and ignores micro-drag under deadzone',
+    (tester) async {
+      final seeks = <Duration>[];
+      await tester.pumpWidget(
+        buildOverlayHarness(
+          prefs: const VideoPlayerPreferences(),
+          onPrefsChanged: (_) {},
+          onSeek: seeks.add,
+          onVolumeChange: (_) {},
+        ),
+      );
+      await tester.pump();
+
+      // Micro drag (< 12px deadzone) does not trigger scrub strip or seek.
+      await tester.dragFrom(const Offset(320, 180), const Offset(8, 0));
+      await tester.pumpAndSettle();
+      expect(seeks, isEmpty);
+      expect(find.byKey(const ValueKey('video-pro-scrub-bar')), findsNothing);
+
+      // Real horizontal drag shows bottom scrub strip while held and commits seek on release.
+      final gesture = await tester.startGesture(const Offset(260, 120));
+      await gesture.moveBy(const Offset(30, 0));
+      await tester.pump();
+      await gesture.moveBy(const Offset(90, 0));
+      await tester.pump();
+      expect(find.byKey(const ValueKey('video-pro-scrub-bar')), findsOneWidget);
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(seeks, isNotEmpty);
+      expect(find.byKey(const ValueKey('video-pro-scrub-bar')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'consecutive double-taps accumulate on side indicator and volume drag uses side meter',
+    (tester) async {
+      final volumes = <double>[];
+      await tester.pumpWidget(
+        buildOverlayHarness(
+          prefs: const VideoPlayerPreferences(volumeGesture: true),
+          onPrefsChanged: (_) {},
+          onSeek: (_) {},
+          onVolumeChange: volumes.add,
+        ),
+      );
+      await tester.pump();
+
+      // Rapid double-tap right twice -> accumulates +20s in side indicator.
+      await tester.tapAt(const Offset(520, 180));
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.tapAt(const Offset(520, 180));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(
+        find.byKey(const ValueKey('video-pro-doubletap-hud')),
+        findsOneWidget,
+      );
+      expect(find.text('+10s'), findsOneWidget);
+
+      await tester.tapAt(const Offset(520, 180));
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.tapAt(const Offset(520, 180));
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(find.text('+20s'), findsOneWidget);
+      await tester.pumpAndSettle();
+
+      // Vertical drag right shows edge-anchored side meter.
+      final volGesture = await tester.startGesture(const Offset(520, 220));
+      await volGesture.moveBy(const Offset(0, -30));
+      await tester.pump();
+      await volGesture.moveBy(const Offset(0, -60));
+      await tester.pump();
+      expect(find.byKey(const ValueKey('video-pro-side-meter')), findsOneWidget);
+      await volGesture.up();
+      await tester.pumpAndSettle();
+      expect(volumes, isNotEmpty);
+    },
+  );
+
+  testWidgets(
+    'hold gesture supports togglePlayPause, pauseWhileHolding, and speed2x',
+    (tester) async {
+      // 1. Default holdAction: togglePlayPause
+      var toggleCount = 0;
+      await tester.pumpWidget(
+        buildOverlayHarness(
+          prefs: const VideoPlayerPreferences(
+            holdAction: VideoHoldGestureAction.togglePlayPause,
+          ),
+          onPrefsChanged: (_) {},
+          onSeek: (_) {},
+          onVolumeChange: (_) {},
+          onTogglePlay: () => toggleCount++,
+        ),
+      );
+      await tester.pump();
+      final hold1 = await tester.startGesture(const Offset(180, 120));
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(toggleCount, 1);
+      expect(find.byKey(const ValueKey('video-pro-hold-pill')), findsOneWidget);
+      await hold1.up();
+      await tester.pumpAndSettle();
+      expect(toggleCount, 1); // stays toggled
+
+      // 2. pauseWhileHolding: pauses on hold, resumes on release
+      toggleCount = 0;
+      await tester.pumpWidget(
+        buildOverlayHarness(
+          prefs: const VideoPlayerPreferences(
+            holdAction: VideoHoldGestureAction.pauseWhileHolding,
+          ),
+          onPrefsChanged: (_) {},
+          onSeek: (_) {},
+          onVolumeChange: (_) {},
+          onTogglePlay: () => toggleCount++,
+        ),
+      );
+      await tester.pump();
+      final hold2 = await tester.startGesture(const Offset(180, 120));
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(toggleCount, 1);
+      expect(find.byKey(const ValueKey('video-pro-hold-pill')), findsOneWidget);
+      await hold2.up();
+      await tester.pumpAndSettle();
+      expect(toggleCount, 2); // resumed on release
     },
   );
 }

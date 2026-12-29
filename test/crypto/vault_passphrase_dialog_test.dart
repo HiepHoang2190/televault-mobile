@@ -197,7 +197,7 @@ void main() {
       // 2. Toggle OFF -> Start returns false
       await tester.tap(find.text('upload'));
       await tester.pumpAndSettle();
-      await tester.tap(find.byType(Switch));
+      await tester.tap(find.byKey(const ValueKey('upload-encrypt-switch')));
       await tester.pumpAndSettle();
       await tester.tap(find.text(vi['tvenc_upload_start']!));
       await tester.pumpAndSettle();

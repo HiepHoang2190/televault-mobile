@@ -30,6 +30,7 @@ import '../services/file_export.dart';
 import '../services/file_intake.dart';
 import '../services/index_db.dart';
 import '../services/offline_download_service.dart';
+import '../services/offline_thumbnail_service.dart';
 import '../services/shared_vault_manager.dart';
 import '../services/telegram/channel_service.dart';
 import '../services/transfer_service.dart';
@@ -38,6 +39,7 @@ import '../settings/app_settings.dart';
 import '../utils/cover_picker.dart';
 import '../utils/entry_name.dart';
 import '../utils/file_viewer_kind.dart';
+import '../utils/random_filename.dart';
 import '../utils/search_history.dart';
 import '../utils/trash.dart';
 import '../widgets/app_ui_components.dart';
@@ -79,6 +81,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   late final SharedVaultProvider _sharedVaultProvider;
   late final CoverCacheService _coverCacheService;
   late final OfflineDownloadService _offlineService;
+  late final OfflineThumbnailService _offlineThumbService;
   late final TvencKeyService _tvencKeyService;
 
   StreamSubscription<void>? _channelSub;
@@ -125,6 +128,13 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       storage: AppSecureStorage(),
       accountKeyScope: '${session.primaryVaultChatId ?? 0}',
       defaultPolicy: TvencAutoLockPolicy.after5Min,
+    );
+    _offlineThumbService = OfflineThumbnailService(
+      thumbRootDir: p.join(
+        session.boot.auth.databaseDirectory,
+        'offline_thumbnails',
+      ),
+      keyService: _tvencKeyService,
     );
     unawaited(_offlineService.refresh());
 
@@ -200,6 +210,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     _sharedVaultProvider.dispose();
     _coverCacheService.dispose();
     _offlineService.dispose();
+    _offlineThumbService.dispose();
+    _tvencKeyService.dispose();
     unawaited(_sharedVaultManager.dispose());
     _vaultProvider.dispose();
     _driveUi.dispose();
@@ -398,33 +410,41 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     return viewerKindOf(pathOrName) == ViewerKind.video;
   }
 
-  Future<({bool encrypt, Uint8List? masterSecret})?> _promptUploadEncryptionIfNeeded(
+  Future<({bool encrypt, bool randomizeNames, Uint8List? masterSecret})?>
+      _promptUploadOptions(
     List<(String local, String dest)> items, {
     required VaultService vault,
   }) async {
-    final videos = items.where((it) => _isUnencryptedVideoName(it.$2)).toList();
-    if (videos.isEmpty) return (encrypt: false, masterSecret: null);
     if (!mounted) return null;
 
     var totalBytes = 0;
-    final videoNames = <String>[];
-    for (final (local, dest) in videos) {
-      videoNames.add(dest.substring(dest.lastIndexOf('/') + 1));
+    var videoCount = 0;
+    final fileNames = <String>[];
+    for (final (local, dest) in items) {
+      fileNames.add(dest.substring(dest.lastIndexOf('/') + 1));
+      if (_isUnencryptedVideoName(dest)) videoCount++;
       try {
         totalBytes += await File(local).length();
       } catch (_) {}
     }
     if (!mounted) return null;
 
-    final destFolder = _activeUploadFolder;
-    final choice = await showEncryptedUploadOptionsDialog(
+    final options = await showUploadOptionsDialog(
       context,
-      videoNames: videoNames,
+      fileNames: fileNames,
+      videoCount: videoCount,
       totalBytes: totalBytes,
-      destFolder: destFolder,
+      destFolder: _activeUploadFolder,
     );
-    if (choice == null) return null;
-    if (!choice) return (encrypt: false, masterSecret: null);
+    if (options == null) return null;
+    final shouldEncrypt = options.encryptVideos && videoCount > 0;
+    if (!shouldEncrypt) {
+      return (
+        encrypt: false,
+        randomizeNames: options.randomizeNames,
+        masterSecret: null,
+      );
+    }
 
     if (!mounted) return null;
     final ok = await ensureVaultPassphraseConfigured(
@@ -437,7 +457,11 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     final masterSecret =
         await _tvencKeyService.tryResolveMasterSecretForChat(vault.chatId);
     if (masterSecret == null) return null;
-    return (encrypt: true, masterSecret: masterSecret);
+    return (
+      encrypt: true,
+      randomizeNames: options.randomizeNames,
+      masterSecret: masterSecret,
+    );
   }
 
   Future<void> _enqueueUploads(
@@ -449,26 +473,30 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     final initialVault = targetVault ?? session.vault;
     if (initialVault == null) return;
 
-    final encDecision = await _promptUploadEncryptionIfNeeded(
+    final decision = await _promptUploadOptions(
       picked,
       vault: initialVault,
     );
-    if (encDecision == null) {
+    if (decision == null) {
       for (final (local, _) in picked) {
         unawaited(cleanupStagedFile(local));
       }
       return;
     }
 
-    final masterSecret = encDecision.masterSecret;
+    final masterSecret = decision.masterSecret;
+    final usedPaths = <String>{};
     var queued = 0;
     try {
-      for (final (local, dest) in picked) {
+      for (final (local, rawDest) in picked) {
         if (!mounted) return;
+        final dest = decision.randomizeNames
+            ? generateRandomVaultPath(rawDest, usedPaths: usedPaths)
+            : rawDest;
         final vault = targetVault ?? session.vault;
         if (vault == null) return;
         final shouldEncrypt =
-            encDecision.encrypt && _isUnencryptedVideoName(dest);
+            decision.encrypt && _isUnencryptedVideoName(dest);
         if (!shouldEncrypt) {
           final digest = await sha256.bind(File(local).openRead()).first;
           final dup = await vault.checkDuplicate(digest.toString());
@@ -669,20 +697,24 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       }
       return;
     }
-    final encDecision = await _promptUploadEncryptionIfNeeded(
+    final decision = await _promptUploadOptions(
       stagedItems,
       vault: vault,
     );
-    if (encDecision == null) {
+    if (decision == null) {
       for (final (local, _) in stagedItems) {
         unawaited(cleanupStagedFile(local));
       }
       return;
     }
-    final masterSecret = encDecision.masterSecret;
+    final masterSecret = decision.masterSecret;
+    final usedPaths = <String>{};
     try {
-      for (final (staged, dest) in stagedItems) {
-        if (encDecision.encrypt &&
+      for (final (staged, rawDest) in stagedItems) {
+        final dest = decision.randomizeNames
+            ? generateRandomVaultPath(rawDest, usedPaths: usedPaths)
+            : rawDest;
+        if (decision.encrypt &&
             masterSecret != null &&
             _isUnencryptedVideoName(dest)) {
           vault.enqueueEncryptedUpload(
@@ -1011,6 +1043,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     required VaultEntry entry,
     required String localPath,
     required IndexDb progressDb,
+    String? displayTitle,
   }) async {
     final settings = context.read<AppSettingsProvider>();
     Uint8List? fileAesKey;
@@ -1035,13 +1068,17 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             chatId: chatId,
             entry: entry,
             mediaUri: proxySession.streamUri.toString(),
+            localSourcePath: localPath,
+            thumbnailService: _offlineThumbService,
             progressDb: progressDb,
-            displayTitle: entry.displayName,
+            displayTitle: displayTitle ?? entry.displayName,
             onDisposeAsync: proxySession.dispose,
           ),
         ),
       ).whenComplete(() {
-        if (mounted) unawaited(_offlineService.refresh());
+        if (mounted) {
+          unawaited(_ensureOfflineThumbnailAfterPlayback(chatId, entry.messageId));
+        }
       });
     } catch (err) {
       if (!mounted) return;
@@ -1053,11 +1090,35 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _ensureOfflineThumbnailAfterPlayback(
+    int chatId,
+    int messageId,
+  ) async {
+    await _offlineService.refresh();
+    if (!mounted) return;
+    final match = _offlineService.items
+        .where((e) => e.file.chatId == chatId && e.file.messageId == messageId)
+        .firstOrNull;
+    if (match == null) return;
+    final file = match.file;
+    if (file.kind != ViewerKind.video) return;
+    if (file.isEncrypted && !_offlineThumbService.isVaultUnlocked) return;
+    final cached = _offlineThumbService.getCachedBytes(
+      file,
+      isVaultUnlocked: _offlineThumbService.isVaultUnlocked,
+    );
+    if (cached != null && cached.isNotEmpty) return;
+    await Future<void>.delayed(const Duration(milliseconds: 350));
+    if (!mounted) return;
+    unawaited(_offlineThumbService.requestThumbnail(file));
+  }
+
   void _navigateToViewer({
     required int chatId,
     required VaultEntry entry,
     required String localPath,
     required IndexDb progressDb,
+    String? displayTitle,
   }) {
     if (entry.isEncrypted) {
       unawaited(
@@ -1066,6 +1127,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           entry: entry,
           localPath: localPath,
           progressDb: progressDb,
+          displayTitle: displayTitle,
         ),
       );
       return;
@@ -1088,8 +1150,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           chatId: chatId,
           entry: entry,
           mediaUri: Uri.file(localPath).toString(),
+          localSourcePath: localPath,
+          thumbnailService: _offlineThumbService,
           progressDb: progressDb,
-          displayTitle: entry.name,
+          displayTitle: displayTitle ?? entry.displayName,
         ),
       _ => PreviewScreen(
           entry: entry,
@@ -1100,7 +1164,14 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     };
     Navigator.push(context, MaterialPageRoute(builder: (_) => screen)).whenComplete(
       () {
-        if (mounted) unawaited(_offlineService.refresh());
+        if (!mounted) return;
+        if (kind == ViewerKind.video) {
+          unawaited(
+            _ensureOfflineThumbnailAfterPlayback(chatId, entry.messageId),
+          );
+        } else {
+          unawaited(_offlineService.refresh());
+        }
       },
     );
   }
@@ -1133,6 +1204,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       entry: entry,
       localPath: file.offlinePath,
       progressDb: session.accountDb,
+      displayTitle: file.displayName,
     );
   }
 
@@ -1148,6 +1220,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         chatId: chatId,
         vaultTitle: _vaultProvider.activeVaultTitle,
         entry: e,
+        isEncrypted: e.isEncrypted,
+        displayNameOverride: e.displayName,
       );
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1511,6 +1585,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     if (ui.section == DriveSection.sharedVaults) return AppTabSettings.tabShared;
     if (ui.section == DriveSection.tags) return AppTabSettings.tabTags;
     if (ui.section == DriveSection.transfers) return AppTabSettings.tabTransfers;
+    if (ui.section == DriveSection.downloads) return AppTabSettings.tabDownloads;
     if (ui.section == DriveSection.vault && isTrashOrInTrash(vp.currentFolder)) {
       return AppTabSettings.tabTrash;
     }
@@ -1538,6 +1613,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         vp.goTo(kTrashFolder);
       case AppTabSettings.tabTransfers:
         ui.setSection(DriveSection.transfers);
+      case AppTabSettings.tabDownloads:
+        ui.setSection(DriveSection.downloads);
       case AppTabSettings.tabSettings:
         ui.setSection(DriveSection.settings);
     }
@@ -1567,6 +1644,23 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         },
       );
     }
+    if (tabId == AppTabSettings.tabDownloads) {
+      return ListenableBuilder(
+        listenable: _offlineService,
+        builder: (context, _) {
+          final count = _offlineService.items.length;
+          return Badge(
+            isLabelVisible: count > 0,
+            label: Text('$count'),
+            child: Icon(
+              selected
+                  ? Icons.offline_pin_rounded
+                  : Icons.offline_pin_outlined,
+            ),
+          );
+        },
+      );
+    }
     return Icon(switch (tabId) {
       AppTabSettings.tabVault =>
         selected ? Icons.home_rounded : Icons.home_outlined,
@@ -1590,6 +1684,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         ChangeNotifierProvider.value(value: _driveUi),
         ChangeNotifierProvider.value(value: _sharedVaultProvider),
         ChangeNotifierProvider.value(value: _offlineService),
+        ChangeNotifierProvider.value(value: _offlineThumbService),
         Provider<CoverCacheService>.value(value: _coverCacheService),
         Provider<TvencKeyService>.value(value: _tvencKeyService),
       ],

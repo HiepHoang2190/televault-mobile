@@ -191,6 +191,25 @@ class OfflineDownloadService extends ChangeNotifier {
     return (pinned: pinned, failed: failed, cancelled: cancelled);
   }
 
+  /// Updates the local friendly display name for `(chatId, messageId)` without
+  /// modifying the Telegram message, caption, or underlying file on disk.
+  Future<void> renameOfflineDisplayName(
+    int chatId,
+    int messageId,
+    String newDisplayName,
+  ) async {
+    final trimmed = newDisplayName.trim();
+    if (trimmed.isEmpty) {
+      throw ArgumentError.value(
+        newDisplayName,
+        'newDisplayName',
+        'Must not be empty',
+      );
+    }
+    await _accountDb.renameOfflineDisplayName(chatId, messageId, trimmed);
+    await refresh();
+  }
+
   /// Removes the local offline copy and DB row for `(chatId, messageId)`.
   ///
   /// Preserves any saved `reading_progress` and never deletes Telegram messages.

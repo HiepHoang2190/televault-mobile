@@ -1,8 +1,8 @@
 import 'dart:convert';
 import 'dart:isolate';
-import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
+import 'package:flutter/foundation.dart';
 
 import '../app_secure_storage.dart';
 import 'tvenc_format.dart';
@@ -102,6 +102,18 @@ class TvencKeyService {
   int _lockEpoch = 0;
   int _lifecycleEpoch = 0;
 
+  /// Incremented whenever the unlock session state may have changed.
+  final ValueNotifier<int> sessionRevision = ValueNotifier<int>(0);
+
+  void _notifySessionChanged() {
+    sessionRevision.value++;
+  }
+
+  /// Releases notifier resources.
+  void dispose() {
+    sessionRevision.dispose();
+  }
+
   String get _passphraseKey => 'tvenc_passphrase_v1_$_accountKeyScope';
   String get _masterChatIndexKey => 'tvenc_master_chats_v1_$_accountKeyScope';
   String get _autoLockPolicyKey => 'tvenc_autolock_policy_v1_$_accountKeyScope';
@@ -141,6 +153,7 @@ class TvencKeyService {
         }
       }
       await _deletePersistedSecrets();
+      _notifySessionChanged();
       return;
     }
 
@@ -163,6 +176,7 @@ class TvencKeyService {
       }
     }
     _backgroundedAt = null;
+    _notifySessionChanged();
   }
 
   /// Returns whether a vault passphrase is saved in secure storage for this account.
@@ -185,6 +199,7 @@ class TvencKeyService {
     _ramPassphrase = null;
     _backgroundedAt = null;
     _clearRamCache();
+    _notifySessionChanged();
   }
 
   /// Handles app moving to background (`paused` / `hidden` / `detached`).
@@ -259,6 +274,7 @@ class TvencKeyService {
     if (!policy.persistsInKeychain) {
       _storeRamSession(passphrase, primaryChatId, masterSecret);
       await _deletePersistedSecrets();
+      _notifySessionChanged();
       return;
     }
     await _replacePersistedPassphrase(
@@ -267,6 +283,7 @@ class TvencKeyService {
       masterSecret: masterSecret,
       epoch: epoch,
     );
+    _notifySessionChanged();
   }
 
   /// Deletes the saved passphrase and all cached master secrets from storage and RAM.
@@ -278,6 +295,7 @@ class TvencKeyService {
     _backgroundedAt = null;
     _clearRamCache();
     await _deletePersistedSecrets();
+    _notifySessionChanged();
   }
 
   Future<void> _deletePersistedSecrets() async {
@@ -564,6 +582,7 @@ class TvencKeyService {
         } else if (!policy.persistsInKeychain) {
           _storeRamSession(passphrase, header.originChatId, masterSecret);
           await _deletePersistedSecrets();
+          _notifySessionChanged();
         } else {
           await _replacePersistedPassphrase(
             passphrase: passphrase,
@@ -571,6 +590,7 @@ class TvencKeyService {
             masterSecret: masterSecret,
             epoch: epoch,
           );
+          _notifySessionChanged();
         }
       }
     } else {

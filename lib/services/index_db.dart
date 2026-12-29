@@ -1087,6 +1087,20 @@ class IndexDb {
     );
   }
 
+  /// Updates only the local friendly `display_name` for an offline file row.
+  Future<void> renameOfflineDisplayName(
+    int chatId,
+    int messageId,
+    String newDisplayName,
+  ) async {
+    await _db.update(
+      'offline_files',
+      {'display_name': newDisplayName},
+      where: 'chat_id = ? AND message_id = ?',
+      whereArgs: [chatId, messageId],
+    );
+  }
+
   /// Returns the total byte size across all currently pinned offline files.
   Future<int> totalOfflineBytes() async {
     final total = Sqflite.firstIntValue(

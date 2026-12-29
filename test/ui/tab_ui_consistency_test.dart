@@ -489,4 +489,16 @@ void main() {
     expect(vaultSwitch.onChanged, isNull);
     expect(tester.takeException(), isNull);
   });
+
+  test('AppTabSettings includes tabDownloads with localized vi/en labels', () {
+    expect(AppTabSettings.allTabIds, contains(AppTabSettings.tabDownloads));
+    expect(
+      AppTabSettings.resolveTabLabel(AppTabSettings.tabDownloads, viStrings()),
+      'Đã tải về',
+    );
+    expect(
+      AppTabSettings.resolveTabLabel(AppTabSettings.tabDownloads, enStrings()),
+      'Downloads',
+    );
+  });
 }

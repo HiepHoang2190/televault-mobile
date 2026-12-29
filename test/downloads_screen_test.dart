@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,8 +10,12 @@ import 'package:televault/models/offline_file_record.dart';
 import 'package:televault/models/reading_progress.dart';
 import 'package:televault/providers/app_settings_provider.dart';
 import 'package:televault/screens/downloads_screen.dart';
+import 'package:televault/services/app_secure_storage.dart';
+import 'package:televault/services/crypto/tvenc_format.dart';
+import 'package:televault/services/crypto/tvenc_key_service.dart';
 import 'package:televault/services/index_db.dart';
 import 'package:televault/services/offline_download_service.dart';
+import 'package:televault/services/offline_thumbnail_service.dart';
 import 'package:televault/settings/app_settings.dart';
 import 'package:televault/utils/file_viewer_kind.dart';
 
@@ -236,7 +241,7 @@ void main() {
   );
 
   testWidgets(
-    'tapping Đọc tiếp / Phát tiếp invokes onOpenItem and Xoá khỏi máy removes copy',
+    'menu actions Đọc tiếp / Phát tiếp invoke onOpenItem and Xoá khỏi máy removes copy',
     (tester) async {
       await tester.runAsync(seedSampleLibrary);
       OfflineFileWithProgress? opened;
@@ -245,43 +250,68 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Tap "Đọc tiếp" on first comic item
-      final openComic = find.byKey(const ValueKey('downloads-open-100-1'));
-      await tester.ensureVisible(openComic);
+      // Open overflow menu -> "Đọc tiếp" on first comic item
+      await tester.tap(find.byKey(const ValueKey('downloads-menu-100-1')));
       await tester.pumpAndSettle();
-      await tester.tap(openComic);
+      await tester.tap(find.byKey(const ValueKey('downloads-open-100-1')));
       await tester.pumpAndSettle();
       expect(opened?.file.displayName, 'Chapter01.cbz');
 
-      // Tap "Phát tiếp" on encrypted video item
-      final openVideo = find.byKey(const ValueKey('downloads-open-200-3'));
-      await tester.ensureVisible(openVideo);
+      // Open overflow menu -> "Phát tiếp" on encrypted video item
+      await tester.tap(find.byKey(const ValueKey('downloads-menu-200-3')));
       await tester.pumpAndSettle();
-      await tester.tap(openVideo);
+      await tester.tap(find.byKey(const ValueKey('downloads-open-200-3')));
       await tester.pumpAndSettle();
       expect(opened?.file.displayName, 'Clip.mp4');
 
-      // Tap "Xoá khỏi máy" on comic item
+      // Open overflow menu -> "Xoá khỏi máy" on comic item
       final comicPath = offlineService.items
           .firstWhere((e) => e.file.messageId == 1)
           .file
           .offlinePath;
       expect(File(comicPath).existsSync(), isTrue);
 
-      final removeComic = find.byKey(const ValueKey('downloads-remove-100-1'));
-      await tester.ensureVisible(removeComic);
+      await tester.tap(find.byKey(const ValueKey('downloads-menu-100-1')));
       await tester.pumpAndSettle();
-      await tester.runAsync(() async {
-        await tester.tap(removeComic);
-        for (var i = 0; i < 40 && offlineService.items.length == 3; i++) {
-          await Future<void>.delayed(const Duration(milliseconds: 25));
-        }
-      });
+      await tester.tap(find.byKey(const ValueKey('downloads-remove-100-1')));
+      await tester.pumpAndSettle();
+
+      // Confirmation dialog should clarify that only local offline copy is deleted.
+      expect(find.text('Xoá khỏi máy?'), findsOneWidget);
+      expect(find.textContaining('Chapter01.cbz'), findsWidgets);
+      expect(
+        find.textContaining('file gốc trên Telegram vẫn được giữ nguyên'),
+        findsOneWidget,
+      );
+
+      // Cancel must keep the file intact.
+      await tester.tap(find.byKey(const ValueKey('downloads-remove-cancel-btn')));
+      await tester.pumpAndSettle();
+      expect(find.text('Chapter01.cbz'), findsOneWidget);
+      expect(File(comicPath).existsSync(), isTrue);
+
+      // Open menu again and confirm removal.
+      await tester.tap(find.byKey(const ValueKey('downloads-menu-100-1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('downloads-remove-100-1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('downloads-remove-confirm-btn')));
+      await tester.pumpAndSettle();
+      for (var i = 0; i < 40 && offlineService.items.length == 3; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump();
+      }
       await tester.pumpAndSettle();
 
       expect(find.text('Chapter01.cbz'), findsNothing);
       expect(File(comicPath).existsSync(), isFalse);
       expect(find.textContaining('2 tệp'), findsOneWidget);
+      expect(
+        find.text('Đã xoá bản tải trên máy của "Chapter01.cbz"'),
+        findsOneWidget,
+      );
     },
   );
 
@@ -319,6 +349,215 @@ void main() {
               'Unexpected layout exception at ${scenario.width}x${scenario.height} (${scenario.scale}x)',
         );
       }
+    },
+  );
+
+  testWidgets('tapping anywhere on the file card invokes onOpenItem', (
+    tester,
+  ) async {
+    await tester.runAsync(seedSampleLibrary);
+    OfflineFileWithProgress? opened;
+    await tester.pumpWidget(
+      buildHarness(onOpenItem: (item) => opened = item),
+    );
+    await tester.pumpAndSettle();
+
+    final cardFinder = find.byKey(const ValueKey('downloads-card-100-1'));
+    expect(cardFinder, findsOneWidget);
+    await tester.tap(cardFinder);
+    await tester.pumpAndSettle();
+    expect(opened?.file.displayName, 'Chapter01.cbz');
+  });
+
+  testWidgets('renaming an offline file updates local displayName only', (
+    tester,
+  ) async {
+    await tester.runAsync(seedSampleLibrary);
+    await tester.pumpWidget(buildHarness(onOpenItem: (_) {}));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('downloads-menu-100-1')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('downloads-rename-100-1')));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.textContaining('file trên Telegram vẫn giữ nguyên'),
+      findsOneWidget,
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('downloads-rename-input')),
+      'One Piece Tập 1',
+    );
+    await tester.tap(find.byKey(const ValueKey('downloads-rename-save-btn')));
+    await tester.pump();
+    await tester.runAsync(() async {
+      for (var i = 0; i < 40; i++) {
+        final item = offlineService.items
+            .where((e) => e.file.messageId == 1)
+            .firstOrNull;
+        if (item?.file.displayName == 'One Piece Tập 1') break;
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+    });
+    await tester.pumpAndSettle();
+
+    expect(find.text('One Piece Tập 1'), findsOneWidget);
+    expect(find.text('Chapter01.cbz'), findsNothing);
+  });
+
+  testWidgets('strips trailing .tvenc suffix on encrypted display names', (
+    tester,
+  ) async {
+    await tester.runAsync(() async {
+      await seedOfflineFile(
+        chatId: 300,
+        messageId: 9,
+        vaultTitle: 'Vault',
+        vaultPath: '/Vid/VID_123.mp4.tvenc',
+        displayName: 'VID_123.mp4.tvenc',
+        size: 1024 * 512,
+        kind: ViewerKind.video,
+        isEncrypted: true,
+      );
+      await offlineService.refresh();
+    });
+    await tester.pumpWidget(buildHarness(onOpenItem: (_) {}));
+    await tester.pumpAndSettle();
+
+    expect(find.text('VID_123.mp4'), findsOneWidget);
+    expect(find.text('VID_123.mp4.tvenc'), findsNothing);
+  });
+
+  testWidgets(
+    'encrypted video thumbnail hides behind lock icon while locked, renders Image when unlocked, and hides again on lock',
+    (tester) async {
+      final kSamplePng = Uint8List.fromList(<int>[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+        0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
+        0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+        0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+        0x42, 0x60, 0x82,
+      ]);
+      const encChatId = -100777888;
+      const passphrase = 'dl-screen-thumb-pass';
+
+      final storage = AppSecureStorage(
+        supportDirectory: () async => tempDir,
+        useFileStore: true,
+      );
+      final keyService = TvencKeyService(
+        storage: storage,
+        accountKeyScope: 'dl_thumb_widget',
+        pbkdf2Iterations: 2000,
+        defaultPolicy: TvencAutoLockPolicy.after5Min,
+      );
+      final thumbService = OfflineThumbnailService(
+        thumbRootDir: p.join(tempDir.path, 'offline_thumbs'),
+        keyService: keyService,
+        frameCapturer: (_) async => kSamplePng,
+      );
+      addTearDown(() {
+        thumbService.dispose();
+        keyService.dispose();
+      });
+
+      await tester.runAsync(() async {
+        final chatDir = Directory(p.join(offlineRoot.path, '$encChatId'));
+        await chatDir.create(recursive: true);
+        final src = File(p.join(tempDir.path, 'raw.mp4'));
+        final dst = File(p.join(chatDir.path, '42_secret.mp4.tvenc'));
+        await src.writeAsBytes(List<int>.generate(128, (i) => i));
+        final master = await keyService.deriveMasterSecret(
+          passphrase,
+          originChatId: encChatId,
+        );
+        await TvencCipher.encryptFile(
+          source: src,
+          dest: dst,
+          originChatId: encChatId,
+          masterSecret: master,
+          meta: const TvencEmbeddedMeta(
+            originalName: 'secret.mp4',
+            mimeType: 'video/mp4',
+          ),
+          chunkPlaintextSize: 1024,
+        );
+        await db.upsertOfflineFile(
+          OfflineFileRecord(
+            chatId: encChatId,
+            messageId: 42,
+            vaultTitle: 'Vault',
+            vaultPath: '/Vid/secret.mp4.tvenc',
+            displayName: 'secret.mp4',
+            offlinePath: dst.path,
+            size: await dst.length(),
+            sha256: 'enc42',
+            kind: ViewerKind.video,
+            isEncrypted: true,
+            downloadedAt: DateTime.utc(2026, 12, 29),
+          ),
+        );
+        await offlineService.refresh();
+      });
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<AppSettingsProvider>.value(value: settings),
+            ChangeNotifierProvider<OfflineDownloadService>.value(
+              value: offlineService,
+            ),
+            ChangeNotifierProvider<OfflineThumbnailService>.value(
+              value: thumbService,
+            ),
+          ],
+          child: MaterialApp(
+            home: Scaffold(
+              body: DownloadsScreen(onOpenItem: (_) {}),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Locked: lock icon visible, no thumbnail Image.
+      expect(find.byIcon(Icons.lock_rounded), findsOneWidget);
+      expect(find.byType(Image), findsNothing);
+
+      // Unlock vault -> _OfflineThumbTile detects unlock transition and loads thumbnail.
+      await tester.runAsync(() async {
+        await keyService.savePassphrase(passphrase, primaryChatId: encChatId);
+      });
+      for (var i = 0; i < 40; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump();
+        if (find.byType(Image).evaluate().isNotEmpty) break;
+      }
+      await tester.pumpAndSettle();
+
+      expect(find.byType(Image), findsOneWidget);
+      expect(find.byIcon(Icons.lock_rounded), findsNothing);
+
+      // Re-lock -> RAM thumbnail wiped and lock icon returns immediately.
+      keyService.lockSession();
+      for (var i = 0; i < 20; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+        if (find.byIcon(Icons.lock_rounded).evaluate().isNotEmpty) break;
+      }
+      await tester.pumpAndSettle();
+
+      expect(find.byIcon(Icons.lock_rounded), findsOneWidget);
+      expect(find.byType(Image), findsNothing);
     },
   );
 }

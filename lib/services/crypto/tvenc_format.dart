@@ -452,7 +452,10 @@ class TvencCipher {
         secretKey: SecretKey(fileAesKey),
         aad: _buildChunkAad(chunkIndex, isFinal),
       );
-      return plain is Uint8List ? plain : Uint8List.fromList(plain);
+      // Always copy into a fresh mutable Uint8List: platform crypto backends
+      // (e.g. cryptography_flutter on Android) can return an unmodifiable view
+      // that passes `is Uint8List` and throws on `fillRange`.
+      return Uint8List.fromList(plain);
     } on SecretBoxAuthenticationError {
       throw TvencAuthenticationException(
         'TVENC1 chunk $chunkIndex authentication failed',

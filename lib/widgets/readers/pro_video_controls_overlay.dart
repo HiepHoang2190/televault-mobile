@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
 
 import '../../models/video_player_preferences.dart';
 import '../../providers/app_settings_provider.dart';
+import '../app_ui_components.dart';
 
 /// Selectable audio or subtitle track exposed by the underlying player.
 class ProVideoTrackOption {
@@ -109,6 +110,7 @@ enum _DragMode { none, brightness, volume, seek }
 class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
   static const Duration _autoHideDelay = Duration(milliseconds: 3500);
   static const Duration _hudHideDelay = Duration(milliseconds: 900);
+  static const double _seekDeadzonePx = 12.0;
 
   bool _controlsVisible = true;
   bool _locked = false;
@@ -118,15 +120,32 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
   double _dragStartValue = 0.0;
   Duration _dragStartPosition = Duration.zero;
   Duration? _scrubPreviewPosition;
+  int _scrubDeltaSeconds = 0;
+  bool _scrubActivated = false;
   double _dragAccumulatedDx = 0.0;
   double _dragAccumulatedDy = 0.0;
 
-  String? _hudText;
-  IconData? _hudIcon;
-  double? _hudProgress;
+  // Side-edge vertical meter state (left = brightness, right = volume).
+  bool? _sideMeterIsLeft;
+  IconData? _sideMeterIcon;
+  double? _sideMeterProgress;
+  int _sideMeterPercent = 0;
+
+  // Left/right double-tap accumulator HUD state.
+  bool? _doubleTapSideIsLeft;
+  int _doubleTapAccumulatedSeconds = 0;
+
+  // Hold (long-press) gesture state.
+  bool _holdActive = false;
+  bool _pausedByHold = false;
+  double? _speedBeforeHold;
+  String? _holdPillText;
+  IconData? _holdPillIcon;
 
   Timer? _hideControlsTimer;
-  Timer? _hideHudTimer;
+  Timer? _hideSideMeterTimer;
+  Timer? _hideDoubleTapTimer;
+  Timer? _hideHoldPillTimer;
   bool _sliderDragging = false;
   Offset? _doubleTapDownPos;
 
@@ -151,7 +170,9 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
   @override
   void dispose() {
     _hideControlsTimer?.cancel();
-    _hideHudTimer?.cancel();
+    _hideSideMeterTimer?.cancel();
+    _hideDoubleTapTimer?.cancel();
+    _hideHoldPillTimer?.cancel();
     super.dispose();
   }
 
@@ -168,23 +189,48 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
     });
   }
 
-  void _showHud({
+  void _showSideMeter({
+    required bool isLeft,
     required IconData icon,
-    required String text,
-    double? progress,
+    required double progress,
+    required int percent,
   }) {
-    _hideHudTimer?.cancel();
+    _hideSideMeterTimer?.cancel();
     setState(() {
-      _hudIcon = icon;
-      _hudText = text;
-      _hudProgress = progress;
+      _sideMeterIsLeft = isLeft;
+      _sideMeterIcon = icon;
+      _sideMeterProgress = progress.clamp(0.0, 1.0);
+      _sideMeterPercent = percent;
     });
-    _hideHudTimer = Timer(_hudHideDelay, () {
+    _hideSideMeterTimer = Timer(_hudHideDelay, () {
       if (mounted) {
         setState(() {
-          _hudText = null;
-          _hudIcon = null;
-          _hudProgress = null;
+          _sideMeterIsLeft = null;
+          _sideMeterIcon = null;
+          _sideMeterProgress = null;
+        });
+      }
+    });
+  }
+
+  void _showDoubleTapHud({
+    required bool isLeft,
+    required int stepSeconds,
+  }) {
+    _hideDoubleTapTimer?.cancel();
+    setState(() {
+      if (_doubleTapSideIsLeft == isLeft) {
+        _doubleTapAccumulatedSeconds += stepSeconds;
+      } else {
+        _doubleTapSideIsLeft = isLeft;
+        _doubleTapAccumulatedSeconds = stepSeconds;
+      }
+    });
+    _hideDoubleTapTimer = Timer(_hudHideDelay, () {
+      if (mounted) {
+        setState(() {
+          _doubleTapSideIsLeft = null;
+          _doubleTapAccumulatedSeconds = 0;
         });
       }
     });
@@ -202,14 +248,9 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
             deltaSeconds * 1000)
         .clamp(0, durationMs);
     widget.onSeek(Duration(milliseconds: targetMs));
-    final settings = context.read<AppSettingsProvider>();
-    _showHud(
-      icon: deltaSeconds < 0
-          ? Icons.fast_rewind_rounded
-          : Icons.fast_forward_rounded,
-      text: deltaSeconds < 0
-          ? settings.t('video_pro_seek_back', {'seconds': '${-deltaSeconds}'})
-          : settings.t('video_pro_seek_forward', {'seconds': '$deltaSeconds'}),
+    _showDoubleTapHud(
+      isLeft: deltaSeconds < 0,
+      stepSeconds: deltaSeconds.abs(),
     );
     _scheduleAutoHide();
   }
@@ -220,29 +261,144 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
   }
 
   void _handleDoubleTap() {
-    if (_locked || !widget.preferences.doubleTapSeek) return;
-    final width = _overlaySize().width;
-    final tapX = _doubleTapDownPos?.dx ?? (width / 2);
-    final isLeft = width > 0 && tapX < width * 0.5;
-    final step = widget.preferences.seekStepSeconds;
-    _seekRelative(isLeft ? -step : step);
+    if (_locked) return;
+    switch (widget.preferences.effectiveDoubleTapAction) {
+      case VideoDoubleTapAction.off:
+        return;
+      case VideoDoubleTapAction.togglePlayPause:
+        widget.onTogglePlay();
+        _showHoldPill(
+          icon: widget.state.playing
+              ? Icons.pause_rounded
+              : Icons.play_arrow_rounded,
+          text: widget.state.playing
+              ? context.read<AppSettingsProvider>().t('video_pro_hold_paused')
+              : context.read<AppSettingsProvider>().t('video_pro_hold_playing'),
+          autoDismiss: true,
+        );
+        _scheduleAutoHide();
+      case VideoDoubleTapAction.seek:
+        final width = _overlaySize().width;
+        final tapX = _doubleTapDownPos?.dx ?? (width / 2);
+        final isLeft = width > 0 && tapX < width * 0.5;
+        final step = widget.preferences.seekStepSeconds;
+        _seekRelative(isLeft ? -step : step);
+    }
+  }
+
+  void _showHoldPill({
+    required IconData icon,
+    required String text,
+    required bool autoDismiss,
+  }) {
+    _hideHoldPillTimer?.cancel();
+    setState(() {
+      _holdPillIcon = icon;
+      _holdPillText = text;
+    });
+    if (autoDismiss) {
+      _hideHoldPillTimer = Timer(_hudHideDelay, () {
+        if (mounted) {
+          setState(() {
+            _holdPillText = null;
+            _holdPillIcon = null;
+          });
+        }
+      });
+    }
+  }
+
+  void _clearHoldPill() {
+    _hideHoldPillTimer?.cancel();
+    if (!mounted) return;
+    setState(() {
+      _holdPillText = null;
+      _holdPillIcon = null;
+    });
+  }
+
+  void _handleLongPressStart(LongPressStartDetails details) {
+    if (_locked || _dragMode != _DragMode.none) return;
+    final action = widget.preferences.holdAction;
+    if (action == VideoHoldGestureAction.off) return;
+    final settings = context.read<AppSettingsProvider>();
+
+    _holdActive = true;
+    switch (action) {
+      case VideoHoldGestureAction.togglePlayPause:
+        final wasPlaying = widget.state.playing;
+        widget.onTogglePlay();
+        _showHoldPill(
+          icon: wasPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+          text: wasPlaying
+              ? settings.t('video_pro_hold_paused')
+              : settings.t('video_pro_hold_playing'),
+          autoDismiss: true,
+        );
+        _holdActive = false;
+      case VideoHoldGestureAction.pauseWhileHolding:
+        if (widget.state.playing) {
+          _pausedByHold = true;
+          widget.onTogglePlay();
+        }
+        _showHoldPill(
+          icon: Icons.pause_rounded,
+          text: settings.t('video_pro_hold_holding_pause'),
+          autoDismiss: false,
+        );
+      case VideoHoldGestureAction.speed2x:
+        _speedBeforeHold = widget.state.speed;
+        widget.onSpeedChange(2.0);
+        _showHoldPill(
+          icon: Icons.fast_forward_rounded,
+          text: settings.t('video_pro_hold_speed_2x'),
+          autoDismiss: false,
+        );
+      case VideoHoldGestureAction.off:
+        _holdActive = false;
+    }
+  }
+
+  void _finishHoldIfActive() {
+    if (!_holdActive) return;
+    _holdActive = false;
+    final action = widget.preferences.holdAction;
+    if (action == VideoHoldGestureAction.pauseWhileHolding) {
+      if (_pausedByHold) {
+        _pausedByHold = false;
+        widget.onTogglePlay();
+      }
+      _clearHoldPill();
+    } else if (action == VideoHoldGestureAction.speed2x) {
+      final restore = _speedBeforeHold;
+      _speedBeforeHold = null;
+      if (restore != null) {
+        widget.onSpeedChange(restore);
+      }
+      _clearHoldPill();
+    }
+    _scheduleAutoHide();
   }
 
   void _handleVerticalDragStart(DragStartDetails details) {
     if (_locked) return;
     final width = _overlaySize().width;
     final isLeftHalf = width > 0 && details.localPosition.dx < width / 2;
+    final action = isLeftHalf
+        ? widget.preferences.effectiveLeftSwipeAction
+        : widget.preferences.effectiveRightSwipeAction;
 
-    if (isLeftHalf && widget.preferences.brightnessGesture) {
-      _dragMode = _DragMode.brightness;
-      _dragStartValue = _brightness;
-      _dragAccumulatedDy = 0.0;
-    } else if (!isLeftHalf && widget.preferences.volumeGesture) {
-      _dragMode = _DragMode.volume;
-      _dragStartValue = widget.state.volume.clamp(0.0, 100.0);
-      _dragAccumulatedDy = 0.0;
-    } else {
-      _dragMode = _DragMode.none;
+    switch (action) {
+      case VideoVerticalSwipeAction.brightness:
+        _dragMode = _DragMode.brightness;
+        _dragStartValue = _brightness;
+        _dragAccumulatedDy = 0.0;
+      case VideoVerticalSwipeAction.volume:
+        _dragMode = _DragMode.volume;
+        _dragStartValue = widget.state.volume.clamp(0.0, 100.0);
+        _dragAccumulatedDy = 0.0;
+      case VideoVerticalSwipeAction.off:
+        _dragMode = _DragMode.none;
     }
   }
 
@@ -251,27 +407,28 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
     final height = _overlaySize().height.clamp(180.0, 1000.0);
     _dragAccumulatedDy -= details.delta.dy;
     final deltaFraction = _dragAccumulatedDy / (height * 0.6);
-    final settings = context.read<AppSettingsProvider>();
 
     if (_dragMode == _DragMode.brightness) {
       final next = (_dragStartValue + deltaFraction).clamp(0.15, 1.0);
       final percent = (next * 100).round();
       setState(() => _brightness = next);
-      _showHud(
+      _showSideMeter(
+        isLeft: true,
         icon: Icons.brightness_6_rounded,
-        text: settings.t('video_pro_hud_brightness', {'percent': '$percent'}),
         progress: next,
+        percent: percent,
       );
     } else if (_dragMode == _DragMode.volume) {
       final next = (_dragStartValue + deltaFraction * 100).clamp(0.0, 100.0);
       widget.onVolumeChange(next);
       final percent = next.round();
-      _showHud(
+      _showSideMeter(
+        isLeft: false,
         icon: next <= 0.5
             ? Icons.volume_off_rounded
             : Icons.volume_up_rounded,
-        text: settings.t('video_pro_hud_volume', {'percent': '$percent'}),
         progress: next / 100.0,
+        percent: percent,
       );
     }
   }
@@ -282,13 +439,19 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
     _dragMode = _DragMode.seek;
     _dragStartPosition = widget.state.position;
     _dragAccumulatedDx = 0.0;
+    _scrubActivated = false;
+    _scrubDeltaSeconds = 0;
     _hideControlsTimer?.cancel();
   }
 
   void _handleHorizontalDragUpdate(DragUpdateDetails details) {
     if (_locked || _dragMode != _DragMode.seek) return;
-    final width = _overlaySize().width.clamp(200.0, 1600.0);
     _dragAccumulatedDx += details.delta.dx;
+    if (!_scrubActivated) {
+      if (_dragAccumulatedDx.abs() < _seekDeadzonePx) return;
+      _scrubActivated = true;
+    }
+    final width = _overlaySize().width.clamp(200.0, 1600.0);
     final durationMs = widget.state.duration.inMilliseconds;
     // Full width drag scrubs up to 120s (or full duration if shorter).
     final maxDeltaMs = durationMs.clamp(10000, 120000);
@@ -296,24 +459,25 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
     final targetMs =
         (_dragStartPosition.inMilliseconds + deltaMs).clamp(0, durationMs);
     final preview = Duration(milliseconds: targetMs);
-    setState(() => _scrubPreviewPosition = preview);
-    _showHud(
-      icon: deltaMs < 0
-          ? Icons.fast_rewind_rounded
-          : Icons.fast_forward_rounded,
-      text:
-          '${formatVideoDuration(preview)} / ${formatVideoDuration(widget.state.duration)}',
-      progress: durationMs > 0 ? targetMs / durationMs : 0.0,
-    );
+    final actualDeltaSec =
+        ((targetMs - _dragStartPosition.inMilliseconds) / 1000).round();
+    setState(() {
+      _scrubPreviewPosition = preview;
+      _scrubDeltaSeconds = actualDeltaSec;
+    });
   }
 
   void _handleDragEnd(DragEndDetails details) {
-    if (_dragMode == _DragMode.seek && _scrubPreviewPosition != null) {
+    if (_dragMode == _DragMode.seek &&
+        _scrubActivated &&
+        _scrubPreviewPosition != null) {
       widget.onSeek(_scrubPreviewPosition!);
     }
     setState(() {
       _dragMode = _DragMode.none;
       _scrubPreviewPosition = null;
+      _scrubActivated = false;
+      _scrubDeltaSeconds = 0;
     });
     _scheduleAutoHide();
   }
@@ -323,18 +487,23 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
     setState(() {
       _dragMode = _DragMode.none;
       _scrubPreviewPosition = null;
+      _scrubActivated = false;
+      _scrubDeltaSeconds = 0;
     });
     _scheduleAutoHide();
   }
 
   void _openSettingsSheet() {
     _hideControlsTimer?.cancel();
+    final cs = Theme.of(context).colorScheme;
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      backgroundColor: const Color(0xFF14161C),
+      backgroundColor: cs.surface,
       shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        borderRadius: BorderRadius.vertical(
+          top: Radius.circular(AppUiTokens.sheetRadius),
+        ),
       ),
       builder: (sheetCtx) {
         return _ProSettingsSheet(
@@ -375,6 +544,9 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
           onTap: _toggleControls,
           onDoubleTapDown: (d) => _doubleTapDownPos = d.localPosition,
           onDoubleTap: _handleDoubleTap,
+          onLongPressStart: _handleLongPressStart,
+          onLongPressEnd: (_) => _finishHoldIfActive(),
+          onLongPressCancel: _finishHoldIfActive,
           onVerticalDragStart: _handleVerticalDragStart,
           onVerticalDragUpdate: _handleVerticalDragUpdate,
           onVerticalDragEnd: _handleDragEnd,
@@ -751,59 +923,262 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
           ),
         ],
 
-        // Floating HUD pill (seek / brightness / volume feedback)
-        if (_hudText != null)
-          IgnorePointer(
-            child: Align(
-              alignment: const Alignment(0, -0.45),
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 9,
-                ),
-                decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.78),
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(
-                    color: Colors.white.withValues(alpha: 0.16),
-                  ),
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Row(
+        // Top-edge pill for hold (long-press) / double-tap play-pause feedback
+        if (_holdPillText != null)
+          Positioned(
+            top: 14,
+            left: 0,
+            right: 0,
+            child: IgnorePointer(
+              child: SafeArea(
+                bottom: false,
+                child: Center(
+                  child: Container(
+                    key: const ValueKey('video-pro-hold-pill'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.72),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.18),
+                      ),
+                    ),
+                    child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        if (_hudIcon != null) ...[
-                          Icon(_hudIcon, color: Colors.white, size: 18),
-                          const SizedBox(width: 8),
+                        if (_holdPillIcon != null) ...[
+                          Icon(_holdPillIcon, color: Colors.white, size: 16),
+                          const SizedBox(width: 6),
                         ],
                         Text(
-                          _hudText!,
+                          _holdPillText!,
                           style: const TextStyle(
                             color: Colors.white,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
                           ),
                         ),
                       ],
                     ),
-                    if (_hudProgress != null) ...[
-                      const SizedBox(height: 6),
+                  ),
+                ),
+              ),
+            ),
+          ),
+
+        // Edge-anchored vertical meter for brightness (left) or volume (right)
+        if (_sideMeterIsLeft != null && _sideMeterProgress != null)
+          Positioned(
+            left: _sideMeterIsLeft! ? 18 : null,
+            right: _sideMeterIsLeft! ? null : 18,
+            top: 0,
+            bottom: 0,
+            child: IgnorePointer(
+              child: Center(
+                child: Container(
+                  key: const ValueKey('video-pro-side-meter'),
+                  width: 44,
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.62),
+                    borderRadius: BorderRadius.circular(22),
+                    border: Border.all(
+                      color: Colors.white.withValues(alpha: 0.14),
+                    ),
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        _sideMeterIcon ?? Icons.volume_up_rounded,
+                        color: Colors.white,
+                        size: 18,
+                      ),
+                      const SizedBox(height: 8),
                       SizedBox(
-                        width: 120,
+                        width: 4,
+                        height: 84,
                         child: ClipRRect(
                           borderRadius: BorderRadius.circular(999),
+                          child: Stack(
+                            alignment: Alignment.bottomCenter,
+                            children: [
+                              Container(
+                                color: Colors.white.withValues(alpha: 0.24),
+                              ),
+                              FractionallySizedBox(
+                                heightFactor: _sideMeterProgress!.clamp(0.0, 1.0),
+                                child: Container(
+                                  color: Theme.of(context).colorScheme.primary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        '$_sideMeterPercent%',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                          fontFeatures: [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+
+        // Side-anchored double-tap seek indicator (never covers video center)
+        if (_doubleTapSideIsLeft != null && _doubleTapAccumulatedSeconds > 0)
+          IgnorePointer(
+            child: Align(
+              alignment: _doubleTapSideIsLeft!
+                  ? const Alignment(-0.62, 0)
+                  : const Alignment(0.62, 0),
+              child: Container(
+                key: const ValueKey('video-pro-doubletap-hud'),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 8,
+                ),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.45),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (_doubleTapSideIsLeft!) ...[
+                      const Icon(
+                        Icons.fast_rewind_rounded,
+                        color: Colors.white,
+                        size: 18,
+                      ),
+                      const SizedBox(width: 4),
+                    ],
+                    Text(
+                      _doubleTapSideIsLeft!
+                          ? '-${_doubleTapAccumulatedSeconds}s'
+                          : '+${_doubleTapAccumulatedSeconds}s',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                    if (!_doubleTapSideIsLeft!) ...[
+                      const SizedBox(width: 4),
+                      const Icon(
+                        Icons.fast_forward_rounded,
+                        color: Colors.white,
+                        size: 18,
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
+
+        // Sleek bottom-edge timeline strip for horizontal swipe scrubbing
+        if (_dragMode == _DragMode.seek &&
+            _scrubActivated &&
+            _scrubPreviewPosition != null)
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: IgnorePointer(
+              child: DecoratedBox(
+                key: const ValueKey('video-pro-scrub-bar'),
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.bottomCenter,
+                    end: Alignment.topCenter,
+                    colors: [
+                      Colors.black.withValues(alpha: 0.72),
+                      Colors.transparent,
+                    ],
+                  ),
+                ),
+                child: SafeArea(
+                  top: false,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 20, 16, 12),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.65),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                formatVideoDuration(_scrubPreviewPosition!),
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w700,
+                                  fontFeatures: [FontFeature.tabularFigures()],
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                _scrubDeltaSeconds >= 0
+                                    ? '+${_scrubDeltaSeconds}s'
+                                    : '${_scrubDeltaSeconds}s',
+                                style: TextStyle(
+                                  color: Theme.of(context).colorScheme.primary,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                  fontFeatures: [FontFeature.tabularFigures()],
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                '/ ${formatVideoDuration(state.duration)}',
+                                style: const TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 12,
+                                  fontFeatures: [FontFeature.tabularFigures()],
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(999),
                           child: LinearProgressIndicator(
-                            value: _hudProgress!.clamp(0.0, 1.0),
-                            minHeight: 3,
+                            value: durationMs > 0
+                                ? (_scrubPreviewPosition!.inMilliseconds /
+                                        durationMs)
+                                    .clamp(0.0, 1.0)
+                                : 0.0,
+                            minHeight: 4,
                             backgroundColor:
                                 Colors.white.withValues(alpha: 0.25),
                           ),
                         ),
-                      ),
-                    ],
-                  ],
+                      ],
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -842,192 +1217,427 @@ class _ProSettingsSheetState extends State<_ProSettingsSheet> {
     widget.onPreferencesChanged(next);
   }
 
+  Widget _buildGestureRow<T>(
+    BuildContext context, {
+    required Key dropdownKey,
+    required IconData icon,
+    required String label,
+    required T value,
+    required List<({T value, String label})> options,
+    required ValueChanged<T> onChanged,
+  }) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      child: Row(
+        children: [
+          Icon(icon, size: 18, color: cs.onSurfaceVariant),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              label,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              decoration: BoxDecoration(
+                color: cs.surface,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: cs.outlineVariant.withValues(alpha: 0.55),
+                ),
+              ),
+              child: DropdownButtonHideUnderline(
+                child: DropdownButton<T>(
+                  key: dropdownKey,
+                  value: value,
+                  isDense: true,
+                  isExpanded: true,
+                  borderRadius: BorderRadius.circular(12),
+                  icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 18),
+                  items: [
+                    for (final opt in options)
+                      DropdownMenuItem<T>(
+                        value: opt.value,
+                        child: Text(
+                          opt.label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                  ],
+                  onChanged: (next) {
+                    if (next != null) onChanged(next);
+                  },
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _hairline(ColorScheme cs) => Divider(
+        height: 1,
+        indent: 14,
+        endIndent: 14,
+        color: cs.outlineVariant.withValues(alpha: AppUiTokens.hairlineAlpha),
+      );
+
+  Widget _buildChoiceChip(
+    BuildContext context, {
+    Key? key,
+    required String label,
+    required bool selected,
+    required VoidCallback onSelected,
+  }) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final brightness = theme.brightness;
+    return ChoiceChip(
+      key: key,
+      label: Text(label),
+      selected: selected,
+      showCheckmark: false,
+      visualDensity: VisualDensity.compact,
+      selectedColor: AppUiTokens.softPrimaryFill(cs, brightness),
+      backgroundColor: cs.surfaceContainerLow,
+      side: BorderSide(
+        color: selected
+            ? AppUiTokens.softPrimaryBorder(cs, brightness)
+            : cs.outlineVariant.withValues(alpha: 0.45),
+      ),
+      labelStyle: theme.textTheme.labelMedium?.copyWith(
+        fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+        color: selected ? cs.primary : cs.onSurface,
+      ),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(AppUiTokens.badgeRadius),
+      ),
+      onSelected: (_) => onSelected(),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final s = context.watch<AppSettingsProvider>().labels;
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
     final maxHeight = MediaQuery.sizeOf(context).height * 0.72;
-    final cs = Theme.of(context).colorScheme;
 
-    return Theme(
-      data: ThemeData.dark(useMaterial3: true).copyWith(
-        colorScheme: cs.copyWith(brightness: Brightness.dark),
-      ),
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxHeight: maxHeight),
-        child: SafeArea(
-          top: false,
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(18, 12, 18, 24),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Center(
-                  child: Container(
-                    width: 36,
-                    height: 4,
-                    margin: const EdgeInsets.only(bottom: 12),
-                    decoration: BoxDecoration(
-                      color: Colors.white24,
-                      borderRadius: BorderRadius.circular(999),
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: maxHeight),
+      child: SafeArea(
+        top: false,
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 22),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  margin: const EdgeInsets.only(bottom: 12),
+                  decoration: BoxDecoration(
+                    color: cs.outlineVariant.withValues(alpha: 0.7),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                ),
+              ),
+              Row(
+                children: [
+                  const AppIconBadge(
+                    icon: Icons.tune_rounded,
+                    size: 34,
+                    iconSize: 18,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      s['video_pro_settings_title']!,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
                   ),
-                ),
-                Text(
-                  s['video_pro_settings_title']!,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 16,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 14),
-                _SectionLabel(s['video_pro_section_gestures']!),
-                SwitchListTile(
-                  key: const ValueKey('video-pro-switch-brightness'),
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(s['video_pro_gesture_brightness']!),
-                  value: _prefs.brightnessGesture,
-                  onChanged: (v) =>
-                      _update(_prefs.copyWith(brightnessGesture: v)),
-                ),
-                SwitchListTile(
-                  key: const ValueKey('video-pro-switch-volume'),
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(s['video_pro_gesture_volume']!),
-                  value: _prefs.volumeGesture,
-                  onChanged: (v) => _update(_prefs.copyWith(volumeGesture: v)),
-                ),
-                SwitchListTile(
-                  key: const ValueKey('video-pro-switch-double-tap'),
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(s['video_pro_gesture_double_tap']!),
-                  value: _prefs.doubleTapSeek,
-                  onChanged: (v) => _update(_prefs.copyWith(doubleTapSeek: v)),
-                ),
-                SwitchListTile(
-                  key: const ValueKey('video-pro-switch-seek'),
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(s['video_pro_gesture_seek']!),
-                  value: _prefs.seekGesture,
-                  onChanged: (v) => _update(_prefs.copyWith(seekGesture: v)),
-                ),
-                const SizedBox(height: 10),
-                _SectionLabel(s['video_pro_section_speed']!),
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: [
-                    for (final speed in VideoPlayerPreferences.allowedSpeeds)
-                      ChoiceChip(
-                        key: ValueKey('video-pro-speed-$speed'),
-                        label: Text(formatPlaybackSpeed(speed)),
-                        selected: (_prefs.playbackSpeed - speed).abs() < 0.01,
-                        visualDensity: VisualDensity.compact,
-                        onSelected: (_) {
-                          widget.onSpeedChange(speed);
-                          _update(_prefs.copyWith(playbackSpeed: speed));
-                        },
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                _SectionLabel(s['video_pro_section_fit']!),
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: [
-                    for (final mode in VideoFitMode.values)
-                      ChoiceChip(
-                        key: ValueKey('video-pro-fit-${mode.storageKey}'),
-                        label: Text(switch (mode) {
-                          VideoFitMode.contain => s['video_pro_fit_contain']!,
-                          VideoFitMode.cover => s['video_pro_fit_cover']!,
-                          VideoFitMode.fill => s['video_pro_fit_fill']!,
-                        }),
-                        selected: _prefs.fitMode == mode,
-                        visualDensity: VisualDensity.compact,
-                        onSelected: (_) =>
-                            _update(_prefs.copyWith(fitMode: mode)),
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                _SectionLabel(s['video_pro_section_seek_step']!),
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: [
-                    for (final step in VideoPlayerPreferences.allowedSeekSteps)
-                      ChoiceChip(
-                        label: Text('${step}s'),
-                        selected: _prefs.seekStepSeconds == step,
-                        visualDensity: VisualDensity.compact,
-                        onSelected: (_) =>
-                            _update(_prefs.copyWith(seekStepSeconds: step)),
-                      ),
-                  ],
-                ),
-                if (widget.state.audioTracks.isNotEmpty) ...[
-                  const SizedBox(height: 14),
-                  _SectionLabel(s['video_pro_section_audio']!),
-                  const SizedBox(height: 6),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: [
-                      for (final track in widget.state.audioTracks)
-                        ChoiceChip(
-                          label: Text(track.label),
-                          selected: widget.state.activeAudioId == track.id,
-                          visualDensity: VisualDensity.compact,
-                          onSelected: (_) {
-                            widget.onSelectAudioTrack(track.id);
-                            Navigator.of(context).pop();
-                          },
-                        ),
-                    ],
+                  IconButton(
+                    icon: const Icon(Icons.close_rounded, size: 20),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => Navigator.of(context).pop(),
                   ),
                 ],
-                if (widget.state.subtitleTracks.isNotEmpty) ...[
-                  const SizedBox(height: 14),
-                  _SectionLabel(s['video_pro_section_subtitle']!),
-                  const SizedBox(height: 6),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: [
-                      ChoiceChip(
-                        label: Text(s['video_pro_subtitle_off']!),
-                        selected: widget.state.activeSubtitleId == null,
-                        visualDensity: VisualDensity.compact,
-                        onSelected: (_) {
-                          widget.onSelectSubtitleTrack(null);
+              ),
+              const SizedBox(height: 10),
+              Divider(
+                height: 1,
+                color: cs.outlineVariant.withValues(
+                  alpha: AppUiTokens.hairlineAlpha,
+                ),
+              ),
+              const SizedBox(height: 14),
+              _SectionLabel(s['video_pro_section_gestures']!),
+              const SizedBox(height: 8),
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainerLow,
+                  borderRadius: BorderRadius.circular(AppUiTokens.cardRadius),
+                  border: Border.all(
+                    color: cs.outlineVariant.withValues(alpha: 0.45),
+                  ),
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _buildGestureRow<VideoHoldGestureAction>(
+                      context,
+                      dropdownKey: const ValueKey('video-pro-gesture-hold'),
+                      icon: Icons.touch_app_rounded,
+                      label: s['video_pro_gesture_hold_label']!,
+                      value: _prefs.holdAction,
+                      options: [
+                        (
+                          value: VideoHoldGestureAction.togglePlayPause,
+                          label: s['video_pro_action_toggle_play']!,
+                        ),
+                        (
+                          value: VideoHoldGestureAction.pauseWhileHolding,
+                          label: s['video_pro_action_pause_hold']!,
+                        ),
+                        (
+                          value: VideoHoldGestureAction.speed2x,
+                          label: s['video_pro_action_speed_2x']!,
+                        ),
+                        (
+                          value: VideoHoldGestureAction.off,
+                          label: s['video_pro_action_off']!,
+                        ),
+                      ],
+                      onChanged: (v) => _update(_prefs.copyWith(holdAction: v)),
+                    ),
+                    _hairline(cs),
+                    _buildGestureRow<VideoDoubleTapAction>(
+                      context,
+                      dropdownKey:
+                          const ValueKey('video-pro-gesture-double-tap'),
+                      icon: Icons.ads_click_rounded,
+                      label: s['video_pro_gesture_double_tap_label']!,
+                      value: _prefs.effectiveDoubleTapAction,
+                      options: [
+                        (
+                          value: VideoDoubleTapAction.seek,
+                          label: s['video_pro_action_seek_sides']!,
+                        ),
+                        (
+                          value: VideoDoubleTapAction.togglePlayPause,
+                          label: s['video_pro_action_toggle_play']!,
+                        ),
+                        (
+                          value: VideoDoubleTapAction.off,
+                          label: s['video_pro_action_off']!,
+                        ),
+                      ],
+                      onChanged: (v) =>
+                          _update(_prefs.copyWith(doubleTapAction: v)),
+                    ),
+                    _hairline(cs),
+                    _buildGestureRow<VideoVerticalSwipeAction>(
+                      context,
+                      dropdownKey:
+                          const ValueKey('video-pro-gesture-left-swipe'),
+                      icon: Icons.swipe_vertical_rounded,
+                      label: s['video_pro_gesture_left_label']!,
+                      value: _prefs.effectiveLeftSwipeAction,
+                      options: [
+                        (
+                          value: VideoVerticalSwipeAction.off,
+                          label: s['video_pro_action_off']!,
+                        ),
+                        (
+                          value: VideoVerticalSwipeAction.brightness,
+                          label: s['video_pro_action_brightness']!,
+                        ),
+                        (
+                          value: VideoVerticalSwipeAction.volume,
+                          label: s['video_pro_action_volume']!,
+                        ),
+                      ],
+                      onChanged: (v) =>
+                          _update(_prefs.copyWith(leftSwipeAction: v)),
+                    ),
+                    _hairline(cs),
+                    _buildGestureRow<VideoVerticalSwipeAction>(
+                      context,
+                      dropdownKey:
+                          const ValueKey('video-pro-gesture-right-swipe'),
+                      icon: Icons.swipe_vertical_rounded,
+                      label: s['video_pro_gesture_right_label']!,
+                      value: _prefs.effectiveRightSwipeAction,
+                      options: [
+                        (
+                          value: VideoVerticalSwipeAction.off,
+                          label: s['video_pro_action_off']!,
+                        ),
+                        (
+                          value: VideoVerticalSwipeAction.volume,
+                          label: s['video_pro_action_volume']!,
+                        ),
+                        (
+                          value: VideoVerticalSwipeAction.brightness,
+                          label: s['video_pro_action_brightness']!,
+                        ),
+                      ],
+                      onChanged: (v) =>
+                          _update(_prefs.copyWith(rightSwipeAction: v)),
+                    ),
+                    _hairline(cs),
+                    _buildGestureRow<VideoHorizontalSwipeAction>(
+                      context,
+                      dropdownKey:
+                          const ValueKey('video-pro-gesture-horizontal'),
+                      icon: Icons.swipe_rounded,
+                      label: s['video_pro_gesture_horizontal_label']!,
+                      value: _prefs.effectiveHorizontalSwipeAction,
+                      options: [
+                        (
+                          value: VideoHorizontalSwipeAction.seek,
+                          label: s['video_pro_action_scrub']!,
+                        ),
+                        (
+                          value: VideoHorizontalSwipeAction.off,
+                          label: s['video_pro_action_off']!,
+                        ),
+                      ],
+                      onChanged: (v) =>
+                          _update(_prefs.copyWith(horizontalSwipeAction: v)),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 14),
+              _SectionLabel(s['video_pro_section_speed']!),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final speed in VideoPlayerPreferences.allowedSpeeds)
+                    _buildChoiceChip(
+                      context,
+                      key: ValueKey('video-pro-speed-$speed'),
+                      label: formatPlaybackSpeed(speed),
+                      selected: (_prefs.playbackSpeed - speed).abs() < 0.01,
+                      onSelected: () {
+                        widget.onSpeedChange(speed);
+                        _update(_prefs.copyWith(playbackSpeed: speed));
+                      },
+                    ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              _SectionLabel(s['video_pro_section_fit']!),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final mode in VideoFitMode.values)
+                    _buildChoiceChip(
+                      context,
+                      key: ValueKey('video-pro-fit-${mode.storageKey}'),
+                      label: switch (mode) {
+                        VideoFitMode.contain => s['video_pro_fit_contain']!,
+                        VideoFitMode.cover => s['video_pro_fit_cover']!,
+                        VideoFitMode.fill => s['video_pro_fit_fill']!,
+                      },
+                      selected: _prefs.fitMode == mode,
+                      onSelected: () =>
+                          _update(_prefs.copyWith(fitMode: mode)),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              _SectionLabel(s['video_pro_section_seek_step']!),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final step in VideoPlayerPreferences.allowedSeekSteps)
+                    _buildChoiceChip(
+                      context,
+                      label: '${step}s',
+                      selected: _prefs.seekStepSeconds == step,
+                      onSelected: () =>
+                          _update(_prefs.copyWith(seekStepSeconds: step)),
+                    ),
+                ],
+              ),
+              if (widget.state.audioTracks.isNotEmpty) ...[
+                const SizedBox(height: 14),
+                _SectionLabel(s['video_pro_section_audio']!),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final track in widget.state.audioTracks)
+                      _buildChoiceChip(
+                        context,
+                        label: track.label,
+                        selected: widget.state.activeAudioId == track.id,
+                        onSelected: () {
+                          widget.onSelectAudioTrack(track.id);
                           Navigator.of(context).pop();
                         },
                       ),
-                      for (final track in widget.state.subtitleTracks)
-                        ChoiceChip(
-                          label: Text(track.label),
-                          selected: widget.state.activeSubtitleId == track.id,
-                          visualDensity: VisualDensity.compact,
-                          onSelected: (_) {
-                            widget.onSelectSubtitleTrack(track.id);
-                            Navigator.of(context).pop();
-                          },
-                        ),
-                    ],
-                  ),
-                ],
+                  ],
+                ),
               ],
-            ),
+              if (widget.state.subtitleTracks.isNotEmpty) ...[
+                const SizedBox(height: 14),
+                _SectionLabel(s['video_pro_section_subtitle']!),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    _buildChoiceChip(
+                      context,
+                      label: s['video_pro_subtitle_off']!,
+                      selected: widget.state.activeSubtitleId == null,
+                      onSelected: () {
+                        widget.onSelectSubtitleTrack(null);
+                        Navigator.of(context).pop();
+                      },
+                    ),
+                    for (final track in widget.state.subtitleTracks)
+                      _buildChoiceChip(
+                        context,
+                        label: track.label,
+                        selected: widget.state.activeSubtitleId == track.id,
+                        onSelected: () {
+                          widget.onSelectSubtitleTrack(track.id);
+                          Navigator.of(context).pop();
+                        },
+                      ),
+                  ],
+                ),
+              ],
+            ],
           ),
         ),
       ),
@@ -1042,11 +1652,11 @@ class _SectionLabel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
     return Text(
       text,
-      style: const TextStyle(
-        color: Colors.white70,
-        fontSize: 12,
+      style: theme.textTheme.labelMedium?.copyWith(
+        color: theme.colorScheme.onSurfaceVariant,
         fontWeight: FontWeight.w700,
         letterSpacing: 0.4,
       ),

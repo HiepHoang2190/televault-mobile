@@ -22,6 +22,7 @@ final class AppTabSettings {
   static const String tabTrash = 'trash';
   static const String tabSettings = 'settings';
   static const String tabTransfers = 'transfers';
+  static const String tabDownloads = 'downloads';
 
   static const List<String> allTabIds = <String>[
     tabVault,
@@ -30,6 +31,7 @@ final class AppTabSettings {
     tabTrash,
     tabSettings,
     tabTransfers,
+    tabDownloads,
   ];
 
   static const List<String> defaultVisibleTabIds = <String>[
@@ -77,6 +79,7 @@ final class AppTabSettings {
       tabTrash => 'nav_trash',
       tabSettings => 'nav_settings',
       tabTransfers => 'transfers_title',
+      tabDownloads => 'nav_downloads',
       _ => null,
     };
     if (key == null) return id;

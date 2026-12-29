@@ -400,4 +400,40 @@ void main() {
     expect(await db.getOfflineFile(-100, 301), isNull);
     expect(await db.getReadingProgress(-100, 301), isNotNull);
   });
+
+  test('renameOfflineDisplayName updates only local displayName without touching Telegram or disk path', () async {
+    final bytes = [10, 20, 30];
+    final cached = File(p.join(cacheDir.path, 'orig_401.mp4'))
+      ..writeAsBytesSync(bytes);
+    final entry = VaultEntry(
+      messageId: 401,
+      path: '/Videos/IMG_20261229_9999.mp4',
+      size: bytes.length,
+      sha256: _sha256OfBytes(bytes),
+      mtime: DateTime.utc(2026, 12, 29),
+      localPath: cached.path,
+    );
+    await vault.db.upsert(entry);
+    final record = await service.pinEntryOffline(
+      vault: vault,
+      chatId: -100,
+      vaultTitle: 'My Vault',
+      entry: entry,
+    );
+    final sentBefore = td.sent.length;
+
+    await service.renameOfflineDisplayName(-100, 401, '  Du lịch Đà Lạt  ');
+    expect(td.sent.length, sentBefore); // zero Telegram calls
+    final updated = await db.getOfflineFile(-100, 401);
+    expect(updated, isNotNull);
+    expect(updated!.displayName, 'Du lịch Đà Lạt');
+    expect(updated.offlinePath, record.offlinePath);
+    expect(updated.vaultPath, '/Videos/IMG_20261229_9999.mp4');
+    expect(File(updated.offlinePath).existsSync(), isTrue);
+
+    await expectLater(
+      service.renameOfflineDisplayName(-100, 401, '   '),
+      throwsArgumentError,
+    );
+  });
 }

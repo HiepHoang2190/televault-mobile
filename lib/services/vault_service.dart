@@ -223,6 +223,16 @@ class VaultService {
     ]);
   }
 
+  /// Permanently deletes all entries inside [kTrashFolder] and returns the
+  /// number of entries removed.
+  Future<int> emptyTrash() async {
+    final all = await db.getAll();
+    final steps = planFolderDelete(all, folder: kTrashFolder);
+    if (steps.isEmpty) return 0;
+    await deleteFolderPermanently(kTrashFolder);
+    return steps.length;
+  }
+
   Future<void> deleteFileOrTrash(VaultEntry entry) async {
     if (isInTrash(entry.path)) {
       await deleteEntries([entry.messageId]);

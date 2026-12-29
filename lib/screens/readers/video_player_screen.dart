@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
@@ -13,6 +15,7 @@ import '../../models/vault_entry.dart';
 import '../../models/video_player_preferences.dart';
 import '../../providers/app_settings_provider.dart';
 import '../../services/index_db.dart';
+import '../../services/offline_thumbnail_service.dart';
 import '../../utils/file_viewer_kind.dart';
 import '../../widgets/readers/pro_video_controls_overlay.dart';
 
@@ -24,6 +27,8 @@ class VideoPlayerScreen extends StatefulWidget {
   final int chatId;
   final VaultEntry entry;
   final String mediaUri;
+  final String? localSourcePath;
+  final OfflineThumbnailService? thumbnailService;
   final IndexDb progressDb;
   final String? displayTitle;
   final Future<void> Function()? onDisposeAsync;
@@ -33,6 +38,8 @@ class VideoPlayerScreen extends StatefulWidget {
     required this.chatId,
     required this.entry,
     required this.mediaUri,
+    this.localSourcePath,
+    this.thumbnailService,
     required this.progressDb,
     this.displayTitle,
     this.onDisposeAsync,
@@ -48,11 +55,13 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
 
   Player? _player;
   VideoController? _controller;
+  final GlobalKey _videoRepaintKey = GlobalKey();
   final List<StreamSubscription<dynamic>> _subs = <StreamSubscription<dynamic>>[];
   Timer? _saveTimer;
 
   int _savedPositionMs = 0;
   bool _didResumeSeek = false;
+  bool _didCaptureLiveThumb = false;
   bool _isLandscapeLocked = false;
   String? _error;
 
@@ -212,6 +221,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
         _controller = controller;
       });
       _syncPlaybackState(player);
+      unawaited(_captureLiveThumbnailWhenReady(player, controller));
     } catch (e) {
       if (localPlayer != null && _player == null) {
         unawaited(localPlayer.dispose());
@@ -221,6 +231,113 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
         _error = '$e';
       });
     }
+  }
+
+  OfflineThumbnailService? _resolveThumbService() {
+    try {
+      return context.read<OfflineThumbnailService?>();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _captureLiveThumbnailWhenReady(
+    Player player,
+    VideoController controller,
+  ) async {
+    if (_didCaptureLiveThumb || !mounted) return;
+    final offlinePath =
+        widget.localSourcePath ?? _localFilePathFromUri(widget.mediaUri);
+    final thumbService = widget.thumbnailService ?? _resolveThumbService();
+    if (thumbService == null) return;
+    try {
+      try {
+        await controller.waitUntilFirstFrameRendered
+            .timeout(const Duration(seconds: 6));
+      } catch (_) {}
+      try {
+        await player.stream.position
+            .firstWhere((pos) => pos > Duration.zero)
+            .timeout(const Duration(seconds: 3));
+      } catch (_) {}
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      if (!mounted || _didCaptureLiveThumb) return;
+      _didCaptureLiveThumb = true;
+      var shot = await player
+          .screenshot(format: 'image/jpeg')
+          .timeout(const Duration(seconds: 4));
+      if ((shot == null || shot.isEmpty) && mounted) {
+        await Future<void>.delayed(const Duration(milliseconds: 450));
+        if (!mounted) return;
+        shot = await player
+            .screenshot(format: 'image/jpeg')
+            .timeout(const Duration(seconds: 4));
+        if (shot == null || shot.isEmpty) {
+          shot = await player.screenshot().timeout(const Duration(seconds: 4));
+        }
+      }
+      if ((shot == null || shot.isEmpty) && Platform.isAndroid && mounted) {
+        shot = await OfflineThumbnailService.tryExtractNativeVideoThumbnail(
+          widget.mediaUri,
+        );
+      }
+      if ((shot == null || shot.isEmpty) && mounted) {
+        shot = await _captureVideoRepaintBoundary();
+      }
+      if (shot == null || shot.isEmpty || !mounted) return;
+      await thumbService.saveCapturedThumbnail(
+        chatId: widget.chatId,
+        messageId: widget.entry.messageId,
+        offlinePath: offlinePath,
+        isEncrypted: widget.entry.isEncrypted,
+        jpegBytes: shot,
+      );
+    } catch (_) {
+      // Best-effort live thumbnail capture only.
+    }
+  }
+
+  Future<Uint8List?> _captureVideoRepaintBoundary() async {
+    final boundary = _videoRepaintKey.currentContext?.findRenderObject()
+        as RenderRepaintBoundary?;
+    if (boundary == null || !boundary.hasSize) return null;
+    ui.Image? image;
+    try {
+      image = await boundary.toImage(pixelRatio: 0.35);
+      final rgba = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+      if (rgba == null) return null;
+      final buf = rgba.buffer.asUint8List();
+      var nonBlackPixels = 0;
+      final step = (buf.length ~/ 512).clamp(4, 256) & ~3;
+      for (var i = 0; i + 3 < buf.length; i += (step == 0 ? 4 : step)) {
+        final r = buf[i];
+        final g = buf[i + 1];
+        final b = buf[i + 2];
+        final a = buf[i + 3];
+        if (a > 0 && (r > 12 || g > 12 || b > 12)) {
+          nonBlackPixels++;
+          if (nonBlackPixels >= 16) break;
+        }
+      }
+      if (nonBlackPixels < 16) return null;
+      final png = await image.toByteData(format: ui.ImageByteFormat.png);
+      return png?.buffer.asUint8List();
+    } catch (_) {
+      return null;
+    } finally {
+      image?.dispose();
+    }
+  }
+
+  String _localFilePathFromUri(String uri) {
+    if (uri.startsWith('file://')) {
+      try {
+        return Uri.parse(uri).toFilePath();
+      } catch (_) {
+        return uri.substring('file://'.length);
+      }
+    }
+    return uri;
   }
 
   Future<void> _persistProgress() async {
@@ -361,10 +478,13 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
           : Stack(
               fit: StackFit.expand,
               children: [
-                Video(
-                  controller: controller,
-                  controls: NoVideoControls,
-                  fit: _prefs.fitMode.boxFit,
+                RepaintBoundary(
+                  key: _videoRepaintKey,
+                  child: Video(
+                    controller: controller,
+                    controls: NoVideoControls,
+                    fit: _prefs.fitMode.boxFit,
+                  ),
                 ),
                 ProVideoControlsOverlay(
                   title: title,

@@ -115,7 +115,7 @@ class EncryptedVideoProxyServer {
         onDispose: handler.dispose,
       );
     } catch (_) {
-      keyCopy.fillRange(0, keyCopy.length, 0);
+      _ProxySessionState._zeroBytes(keyCopy);
       await initRaf?.close();
       await server?.close(force: true);
       rethrow;
@@ -204,6 +204,14 @@ class _ProxySessionState {
     );
   }
 
+  static void _zeroBytes(Uint8List bytes) {
+    try {
+      bytes.fillRange(0, bytes.length, 0);
+    } on UnsupportedError {
+      // Unmodifiable typed-data view from platform crypto cannot be mutated.
+    }
+  }
+
   Future<void> dispose() async {
     if (_disposed) {
       return;
@@ -215,12 +223,12 @@ class _ProxySessionState {
       // Ignore close errors during teardown.
     }
     _clearCache();
-    fileAesKey.fillRange(0, fileAesKey.length, 0);
+    _zeroBytes(fileAesKey);
   }
 
   void _clearCache() {
     for (final chunk in _chunkCache.values) {
-      chunk.fillRange(0, chunk.length, 0);
+      _zeroBytes(chunk);
     }
     _chunkCache.clear();
   }
@@ -336,7 +344,7 @@ class _ProxySessionState {
           response.add(slice);
           await response.flush();
         } finally {
-          slice.fillRange(0, slice.length, 0);
+          _zeroBytes(slice);
         }
       }
 
@@ -395,20 +403,20 @@ class _ProxySessionState {
       chunkIndex,
     );
     if (_disposed) {
-      plain.fillRange(0, plain.length, 0);
+      _zeroBytes(plain);
       throw StateError('EncryptedVideoSession has been disposed');
     }
 
     final slice = plain.sublist(sliceStart, sliceEndExclusive);
     if (maxCachedChunks == 0) {
-      plain.fillRange(0, plain.length, 0);
+      _zeroBytes(plain);
       return slice;
     }
 
     final existing = _chunkCache.remove(chunkIndex);
     if (existing != null) {
       _chunkCache[chunkIndex] = existing;
-      plain.fillRange(0, plain.length, 0);
+      _zeroBytes(plain);
       return slice;
     }
 
@@ -416,7 +424,7 @@ class _ProxySessionState {
       final oldestKey = _chunkCache.keys.first;
       final evicted = _chunkCache.remove(oldestKey);
       if (evicted != null) {
-        evicted.fillRange(0, evicted.length, 0);
+        _zeroBytes(evicted);
       }
     }
     _chunkCache[chunkIndex] = plain;

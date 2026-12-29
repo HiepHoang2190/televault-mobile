@@ -1,5 +1,7 @@
 import 'dart:math' as math;
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -490,6 +492,62 @@ class _BrowserScreenState extends State<BrowserScreen> {
     );
   }
 
+  Future<void> _confirmEmptyTrash(
+    BuildContext context,
+    VaultProvider vp,
+    DriveUiProvider ui,
+    int trashCount,
+  ) async {
+    final settings = context.read<AppSettingsProvider>();
+    final s = settings.labels;
+    final cs = Theme.of(context).colorScheme;
+    final vault = context.read<SessionProvider>().vault;
+    if (vault == null) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(s['trash_empty_all_title']!),
+        content: Text(
+          settings.t('trash_empty_all_confirm', {'count': '$trashCount'}),
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey('trash-empty-cancel-btn'),
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(s['action_cancel']!),
+          ),
+          FilledButton(
+            key: const ValueKey('trash-empty-confirm-btn'),
+            style: FilledButton.styleFrom(
+              backgroundColor: cs.error,
+              foregroundColor: cs.onError,
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(s['action_delete_forever']!),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      final deleted = await vault.emptyTrash();
+      if (!context.mounted) return;
+      ui.clearSelection();
+      await vp.refresh();
+      if (!context.mounted) return;
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(
+          behavior: SnackBarBehavior.floating,
+          content: Text(
+            settings.t('trash_emptied_snack', {'count': '$deleted'}),
+          ),
+        ),
+      );
+    } catch (e) {
+      _showError(e);
+    }
+  }
+
   Widget _emptyState(BuildContext context, VaultProvider vp, Map<String, String> s) {
     final inTrash = isTrashOrInTrash(vp.currentFolder);
     return AppEmptyState(
@@ -855,6 +913,72 @@ class _BrowserScreenState extends State<BrowserScreen> {
           ),
           const Divider(height: 1),
         ],
+        if (isTrashOrInTrash(vp.currentFolder))
+          Builder(
+            builder: (ctx) {
+              final trashCount =
+                  vp.allEntries.where((e) => isInTrash(e.path)).length;
+              if (trashCount == 0) return const SizedBox.shrink();
+              final theme = Theme.of(ctx);
+              final cs = theme.colorScheme;
+              final settings = ctx.watch<AppSettingsProvider>();
+              final s = settings.labels;
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Material(
+                    color: cs.surfaceContainerLow,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.delete_outline_rounded,
+                            size: 16,
+                            color: cs.onSurfaceVariant,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              settings.t(
+                                'trash_summary_count',
+                                {'count': '$trashCount'},
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: cs.onSurfaceVariant,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          TextButton.icon(
+                            key: const ValueKey('trash-empty-all-btn'),
+                            style: TextButton.styleFrom(
+                              foregroundColor: cs.error,
+                              visualDensity: VisualDensity.compact,
+                            ),
+                            icon: const Icon(
+                              Icons.delete_forever_outlined,
+                              size: 18,
+                            ),
+                            label: Text(s['trash_empty_all']!),
+                            onPressed: () => unawaited(
+                              _confirmEmptyTrash(ctx, vp, ui, trashCount),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const Divider(height: 1),
+                ],
+              );
+            },
+          ),
         Expanded(
           child: Stack(
             children: [
