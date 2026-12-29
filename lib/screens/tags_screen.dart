@@ -29,7 +29,7 @@ class _TagsScreenState extends State<TagsScreen> {
       return;
     }
     try {
-      final loaded = await session.boot.db.allTags();
+      final loaded = await session.activeVaultDb.allTags();
       if (!mounted) return;
       setState(() {
         _tags = loaded;

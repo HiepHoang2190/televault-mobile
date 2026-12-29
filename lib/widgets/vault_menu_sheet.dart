@@ -7,6 +7,7 @@ import '../providers/app_settings_provider.dart';
 import '../providers/drive_ui_provider.dart';
 import '../providers/session_provider.dart';
 import '../providers/vault_provider.dart';
+import '../services/telegram/channel_service.dart';
 import '../services/transfer_service.dart';
 import '../settings/app_settings.dart';
 import '../utils/trash.dart';
@@ -18,6 +19,10 @@ void showVaultMenuSheet(
   BuildContext context, {
   required VoidCallback onOpenTransfers,
   VoidCallback? onNewPressed,
+  List<SharedVaultInfo> ownedVaults = const [],
+  int? activeOwnedVaultId,
+  ValueChanged<int>? onSelectOwnedVault,
+  VoidCallback? onCreateOwnedVault,
 }) {
   final DriveUiProvider ui = context.read<DriveUiProvider>();
   final VaultProvider vp = context.read<VaultProvider>();
@@ -50,6 +55,10 @@ void showVaultMenuSheet(
         onClose: safeClose,
         onOpenTransfers: onOpenTransfers,
         onNewPressed: onNewPressed,
+        ownedVaults: ownedVaults,
+        activeOwnedVaultId: activeOwnedVaultId,
+        onSelectOwnedVault: onSelectOwnedVault,
+        onCreateOwnedVault: onCreateOwnedVault,
       );
     },
     transitionBuilder: (
@@ -80,6 +89,10 @@ final class _VaultMenuSheet extends StatelessWidget {
     required this.onClose,
     required this.onOpenTransfers,
     this.onNewPressed,
+    this.ownedVaults = const [],
+    this.activeOwnedVaultId,
+    this.onSelectOwnedVault,
+    this.onCreateOwnedVault,
   });
 
   final DriveUiProvider ui;
@@ -88,6 +101,10 @@ final class _VaultMenuSheet extends StatelessWidget {
   final VoidCallback onClose;
   final VoidCallback onOpenTransfers;
   final VoidCallback? onNewPressed;
+  final List<SharedVaultInfo> ownedVaults;
+  final int? activeOwnedVaultId;
+  final ValueChanged<int>? onSelectOwnedVault;
+  final VoidCallback? onCreateOwnedVault;
 
   @override
   Widget build(BuildContext context) {
@@ -113,6 +130,10 @@ final class _VaultMenuSheet extends StatelessWidget {
               onClose: onClose,
               onOpenTransfers: onOpenTransfers,
               onNewPressed: onNewPressed,
+              ownedVaults: ownedVaults,
+              activeOwnedVaultId: activeOwnedVaultId,
+              onSelectOwnedVault: onSelectOwnedVault,
+              onCreateOwnedVault: onCreateOwnedVault,
             ),
           ),
         ),
@@ -129,6 +150,10 @@ final class _VaultMenuContent extends StatelessWidget {
     required this.onClose,
     required this.onOpenTransfers,
     this.onNewPressed,
+    this.ownedVaults = const [],
+    this.activeOwnedVaultId,
+    this.onSelectOwnedVault,
+    this.onCreateOwnedVault,
   });
 
   final DriveUiProvider ui;
@@ -137,6 +162,10 @@ final class _VaultMenuContent extends StatelessWidget {
   final VoidCallback onClose;
   final VoidCallback onOpenTransfers;
   final VoidCallback? onNewPressed;
+  final List<SharedVaultInfo> ownedVaults;
+  final int? activeOwnedVaultId;
+  final ValueChanged<int>? onSelectOwnedVault;
+  final VoidCallback? onCreateOwnedVault;
 
   @override
   Widget build(BuildContext context) {
@@ -319,6 +348,116 @@ final class _VaultMenuContent extends StatelessWidget {
                 ),
               ),
             ),
+
+            if (ownedVaults.isNotEmpty &&
+                (onSelectOwnedVault != null || onCreateOwnedVault != null))
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: isDark ? cs.surfaceContainer : cs.surfaceContainerLow,
+                    borderRadius: BorderRadius.circular(AppUiTokens.cardRadius),
+                    border: Border.all(
+                      color: cs.outlineVariant.withValues(alpha: isDark ? 0.5 : 0.45),
+                    ),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                (s['vault_my_vaults_section'] ?? s['nav_vault']!).toUpperCase(),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: cs.onSurfaceVariant,
+                                  fontWeight: FontWeight.w700,
+                                  letterSpacing: 0.8,
+                                ),
+                              ),
+                            ),
+                            if (onCreateOwnedVault != null)
+                              TextButton.icon(
+                                key: const ValueKey<String>('menu-create-vault-btn'),
+                                style: TextButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                ),
+                                icon: const Icon(Icons.add_rounded, size: 16),
+                                label: Text(
+                                  s['vault_create_action'] ?? 'New Vault',
+                                  style: const TextStyle(fontSize: 12),
+                                ),
+                                onPressed: () {
+                                  onClose();
+                                  onCreateOwnedVault!();
+                                },
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        for (final v in ownedVaults)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 2),
+                            child: Material(
+                              color: activeOwnedVaultId == v.chatId
+                                  ? AppUiTokens.softPrimaryFill(cs, theme.brightness)
+                                  : Colors.transparent,
+                              borderRadius: BorderRadius.circular(10),
+                              child: InkWell(
+                                key: ValueKey<String>('menu-owned-vault-${v.chatId}'),
+                                borderRadius: BorderRadius.circular(10),
+                                onTap: onSelectOwnedVault == null
+                                    ? null
+                                    : () {
+                                        onClose();
+                                        onSelectOwnedVault!(v.chatId);
+                                      },
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        activeOwnedVaultId == v.chatId
+                                            ? Icons.check_circle_rounded
+                                            : Icons.cloud_outlined,
+                                        size: 16,
+                                        color: activeOwnedVaultId == v.chatId
+                                            ? cs.primary
+                                            : cs.onSurfaceVariant,
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Expanded(
+                                        child: Text(
+                                          v.title,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: theme.textTheme.bodySmall?.copyWith(
+                                            fontWeight: activeOwnedVaultId == v.chatId
+                                                ? FontWeight.w700
+                                                : FontWeight.w500,
+                                            color: activeOwnedVaultId == v.chatId
+                                                ? cs.primary
+                                                : cs.onSurface,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
 
             if (onNewPressed != null)
               Padding(

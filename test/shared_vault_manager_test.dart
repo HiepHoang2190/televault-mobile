@@ -229,4 +229,105 @@ void main() {
     queue.dispose();
     await manager.dispose();
   });
+
+  test('discover splits ownedExtraVaults and sharedOnlyVaults and prunes removed ghost vault', () async {
+    final ghostDir = Directory('${tempDir.path}/shared-vaults/400')..createSync(recursive: true);
+    expect(ghostDir.existsSync(), isTrue);
+
+    final td = ScriptedTd();
+    td.responses['getChats'] = [
+      {'chat_ids': [200, 300]},
+    ];
+    td.responses['getChat'] = [
+      {'id': 200, 'title': 'My Comics Vault', 'type': {'@type': 'chatTypeSupergroup', 'is_channel': true, 'supergroup_id': 20}},
+      {'id': 300, 'title': 'Team Vault', 'type': {'@type': 'chatTypeSupergroup', 'is_channel': true, 'supergroup_id': 30}},
+      {'id': 400, 'title': 'Ghost Vault', 'type': {'@type': 'chatTypeSupergroup', 'is_channel': true, 'supergroup_id': 40}},
+    ];
+    td.responses['getSupergroupFullInfo'] = [
+      {'description': '#televault-v1'},
+      {'description': '#televault-v1'},
+    ];
+    td.responses['getSupergroup'] = [
+      {'status': {'@type': 'chatMemberStatusCreator'}},
+      {'status': {'@type': 'chatMemberStatusAdministrator', 'rights': {'can_post_messages': true}}},
+      {'status': {'@type': 'chatMemberStatusLeft'}},
+    ];
+
+    final manager = SharedVaultManager(
+      td: td,
+      ownChatId: 100,
+      userDataPath: tempDir.path,
+      dbFactory: databaseFactoryFfi,
+    );
+    await manager.discover();
+
+    expect(manager.ownedExtraVaults.map((v) => v.chatId), [200]);
+    expect(manager.sharedOnlyVaults.map((v) => v.chatId), [300]);
+    expect(manager.sharedOnlyVaults.single.canWrite, isTrue);
+    expect(manager.discoveredVaults.any((v) => v.chatId == 400), isFalse);
+
+    await manager.dispose();
+  });
+
+  test('createOwnedVault creates channel and initializes writable owned vault instance', () async {
+    final td = ScriptedTd();
+    td.responses['createNewSupergroupChat'] = [
+      {'@type': 'chat', 'id': 555},
+    ];
+    final manager = SharedVaultManager(
+      td: td,
+      ownChatId: 100,
+      userDataPath: tempDir.path,
+      dbFactory: databaseFactoryFfi,
+    );
+    final created = await manager.createOwnedVault('  Backup Docs  ');
+    expect(created.chatId, 555);
+    expect(created.title, 'Backup Docs');
+    expect(created.isOwner, isTrue);
+    expect(created.canWrite, isTrue);
+    expect(manager.ownedExtraVaults.single.chatId, 555);
+    expect(manager.dbFor(555), isNotNull);
+    expect(manager.channelFor(555), isNotNull);
+
+    await manager.dispose();
+  });
+
+  test('ensureWritableSharedVault allows writable vaults and rejects read-only vaults', () async {
+    final td = ScriptedTd();
+    td.responses['getChats'] = [
+      {'chat_ids': [300, 301]},
+    ];
+    td.responses['getChat'] = [
+      {'id': 300, 'title': 'Writable', 'type': {'@type': 'chatTypeSupergroup', 'is_channel': true, 'supergroup_id': 30}},
+      {'id': 301, 'title': 'ReadOnly', 'type': {'@type': 'chatTypeSupergroup', 'is_channel': true, 'supergroup_id': 31}},
+    ];
+    td.responses['getSupergroupFullInfo'] = [
+      {'description': '#televault-v1'},
+      {'description': '#televault-v1'},
+    ];
+    td.responses['getSupergroup'] = [
+      {'status': {'@type': 'chatMemberStatusAdministrator', 'rights': {'can_post_messages': true}}},
+      {'status': {'@type': 'chatMemberStatusMember'}},
+    ];
+    td.responses['getChatHistory'] = [
+      {'@type': 'messages', 'messages': []},
+    ];
+
+    final manager = SharedVaultManager(
+      td: td,
+      ownChatId: 100,
+      userDataPath: tempDir.path,
+      dbFactory: databaseFactoryFfi,
+    );
+    await manager.discover();
+
+    final queue = TransferQueue(maxConcurrent: 1);
+    expect(await manager.ensureWritableSharedVault(301, queue), isNull);
+    final writableSvc = await manager.ensureWritableSharedVault(300, queue);
+    expect(writableSvc, isNotNull);
+    expect(writableSvc!.chatId, 300);
+
+    queue.dispose();
+    await manager.dispose();
+  });
 }

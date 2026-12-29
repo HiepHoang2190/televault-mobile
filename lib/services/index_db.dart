@@ -11,6 +11,7 @@ import '../theme/theme_preset_ids.dart';
 import '../utils/folder_tags.dart';
 import '../utils/search_text.dart';
 import '../utils/trash.dart';
+import '../utils/version_archive.dart';
 import 'cache_manager.dart';
 
 class JournalItem {
@@ -416,7 +417,10 @@ class IndexDb {
     final all = await getAll();
 
     Iterable<VaultEntry> candidates = all.where(
-      (e) => !e.isDir && (includeTrash || !isInTrash(e.path)),
+      (e) =>
+          !e.isDir &&
+          !isArchivedVersionPath(e.path) &&
+          (includeTrash || !isInTrash(e.path)),
     );
 
     final normalizedPrefix = normalizeFolderPrefix(folderPrefix);
@@ -451,7 +455,9 @@ class IndexDb {
   Future<Map<String, int>> allTags() async {
     final folderTags = await folderTagsIndex();
     final counts = <String, int>{};
-    for (final e in (await getAll()).where((x) => !x.isDir && !isInTrash(x.path))) {
+    for (final e in (await getAll()).where(
+      (x) => !x.isDir && !isInTrash(x.path) && !isArchivedVersionPath(x.path),
+    )) {
       for (final t in effectiveTagsForPath(e.path, folderTags)) {
         counts[t] = (counts[t] ?? 0) + 1;
       }

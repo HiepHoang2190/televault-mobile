@@ -17,12 +17,18 @@ import '../widgets/vault_menu_items.dart';
 class SharedVaultScreen extends StatelessWidget {
   final Future<void> Function(int chatId, VaultEntry entry) onDownload;
   final void Function(int chatId, VaultEntry entry) onPreview;
+  final VoidCallback? onCreateFolder;
+  final VoidCallback? onUploadFiles;
+  final VoidCallback? onUploadFolder;
   final bool showHeader;
 
   const SharedVaultScreen({
     super.key,
     required this.onDownload,
     required this.onPreview,
+    this.onCreateFolder,
+    this.onUploadFiles,
+    this.onUploadFolder,
     this.showHeader = true,
   });
 
@@ -150,14 +156,22 @@ class SharedVaultScreen extends StatelessWidget {
                     ),
                     subtitle: Padding(
                       padding: const EdgeInsets.only(top: 6),
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: AppStatusBadge(
-                          label: settings.t(
-                            'shared_vault_id',
-                            {'id': '${v.chatId}'},
+                      child: Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        children: [
+                          AppStatusBadge(
+                            label: settings.t(
+                              'shared_vault_id',
+                              {'id': '${v.chatId}'},
+                            ),
                           ),
-                        ),
+                          AppStatusBadge(
+                            label: v.canWrite
+                                ? (s['shared_vault_can_upload'] ?? 'Can upload')
+                                : (s['shared_vault_read_only'] ?? 'Read-only'),
+                          ),
+                        ],
                       ),
                     ),
                     trailing: Icon(
@@ -189,6 +203,7 @@ class SharedVaultScreen extends StatelessWidget {
     final hPad = AppBreakpoints.horizontalInset(context);
     final totalCount = sv.folders.length + sv.files.length;
 
+    final canWrite = sv.activeVault?.canWrite == true;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -238,6 +253,12 @@ class SharedVaultScreen extends StatelessWidget {
                     onSelectPath: sv.goTo,
                   ),
                 ),
+                if (canWrite && !compact) ...[
+                  AppStatusBadge(
+                    label: s['shared_vault_can_upload'] ?? 'Can upload',
+                  ),
+                  const SizedBox(width: 4),
+                ],
                 IconButton(
                   constraints: const BoxConstraints.tightFor(
                     width: 36,
@@ -322,6 +343,27 @@ class SharedVaultScreen extends StatelessWidget {
                   ? AppEmptyState(
                       icon: Icons.folder_open_rounded,
                       title: s['empty_folder'] ?? 'Folder is empty',
+                      subtitle: canWrite ? s['shared_vault_upload_hint'] : null,
+                      action: canWrite && onUploadFiles != null
+                          ? Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              alignment: WrapAlignment.center,
+                              children: [
+                                if (onCreateFolder != null)
+                                  OutlinedButton.icon(
+                                    onPressed: onCreateFolder,
+                                    icon: const Icon(Icons.create_new_folder_outlined, size: 18),
+                                    label: Text(s['ctx_new_folder'] ?? 'New folder'),
+                                  ),
+                                FilledButton.tonalIcon(
+                                  onPressed: onUploadFiles,
+                                  icon: const Icon(Icons.upload_file_outlined, size: 18),
+                                  label: Text(s['ctx_upload_file'] ?? 'Upload file'),
+                                ),
+                              ],
+                            )
+                          : null,
                     )
                   : Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,

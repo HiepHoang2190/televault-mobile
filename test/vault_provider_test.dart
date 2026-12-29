@@ -68,4 +68,60 @@ void main() {
     provider.dispose();
     await expectLater(refreshFut, completes);
   });
+
+  test('switchVault swaps active IndexDb, resets navigation state, and refreshes entries', () async {
+    final db2Path = nextTestDbPath();
+    final db2 = await IndexDb.open(databaseFactoryFfi, db2Path);
+    try {
+      await db2.upsert(VaultEntry(
+        messageId: 10,
+        path: '/comics/one-piece.cbz',
+        size: 42,
+        sha256: 'c1',
+        mtime: DateTime.utc(2026, 12, 29),
+      ));
+
+      await p.openFolder('docs');
+      p.toggleFolderExpanded('/docs/');
+      p.setScope(BrowseScope.files);
+
+      await p.switchVault(db2, chatId: -200, title: 'Comics Vault');
+
+      expect(p.activeChatId, -200);
+      expect(p.activeVaultTitle, 'Comics Vault');
+      expect(p.currentFolder, '/');
+      expect(p.scope, BrowseScope.folders);
+      expect(p.expandedFolders, isEmpty);
+      expect(p.listing.folders, ['comics']);
+      expect(p.listing.files, isEmpty);
+    } finally {
+      await db2.close();
+      await deleteTestDb(db2Path);
+    }
+  });
+
+  test('stale refresh from previous vault cannot overwrite entries after switchVault', () async {
+    final db2Path = nextTestDbPath();
+    final db2 = await IndexDb.open(databaseFactoryFfi, db2Path);
+    try {
+      await db2.upsert(VaultEntry(
+        messageId: 99,
+        path: '/new-vault/chapter1.cbz',
+        size: 128,
+        sha256: 'nv1',
+        mtime: DateTime.utc(2026, 12, 29),
+      ));
+
+      final staleRefresh = p.refresh();
+      await p.switchVault(db2, chatId: -300, title: 'New Vault');
+      await staleRefresh;
+
+      expect(p.activeChatId, -300);
+      expect(p.listing.folders, ['new-vault']);
+      expect(p.allEntries.map((e) => e.messageId), [99]);
+    } finally {
+      await db2.close();
+      await deleteTestDb(db2Path);
+    }
+  });
 }

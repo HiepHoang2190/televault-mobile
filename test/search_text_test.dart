@@ -41,4 +41,14 @@ void main() {
     expect(searchTextMatches(pathZwsp, 'Hậ'), isTrue);
     expect(searchTextMatches(pathZwsp, 'Hậu'), isTrue);
   });
+
+  test('multi-token search normalizes separators like Desktop core', () {
+    expect(normalizeSearchKey('Wind_Breaker-Vol.01/ch_02.cbz'), 'wind breaker vol 01 ch 02 cbz');
+    expect(tokenizeForSearch('Win_breaker 01'), ['win', 'breaker', '01']);
+
+    expect(searchTextMatches('/Manga/Wind_Breaker/Vol_01.cbz', 'Win breaker'), isTrue);
+    expect(searchTextMatches('/Manga/Wind-Breaker/Vol.01.cbz', 'win breaker 01'), isTrue);
+    expect(searchTextMatches('/Truyện/Tập-01.cbz', 'tap 01'), isTrue);
+    expect(searchTextMatches('/Truyện/Tập-01.cbz', 'tap 02'), isFalse);
+  });
 }

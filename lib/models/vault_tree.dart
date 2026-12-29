@@ -1,5 +1,6 @@
 import 'vault_entry.dart';
 import '../utils/trash.dart';
+import '../utils/version_archive.dart';
 
 enum VaultSortField { name, mtime, size }
 
@@ -81,7 +82,7 @@ StoryFolder? extractStoryFolder(String filePath) {
 List<StoryFolder> listStoryFolders(List<VaultEntry> all) {
   final folderMap = <String, ({StoryFolder story, int size, DateTime mtime})>{};
   for (final file in all) {
-    if (file.isDir || isInTrash(file.path)) continue;
+    if (file.isDir || isInTrash(file.path) || isArchivedVersionPath(file.path)) continue;
     final story = extractStoryFolder(file.path);
     if (story == null) continue;
     final existing = folderMap[story.path];
@@ -144,7 +145,9 @@ FolderListing listStories(List<VaultEntry> all) {
 }
 
 FolderListing listFlatFiles(List<VaultEntry> all) {
-  final files = all.where((e) => !e.isDir && !isInTrash(e.path)).toList();
+  final files = all
+      .where((e) => !e.isDir && !isInTrash(e.path) && !isArchivedVersionPath(e.path))
+      .toList();
   return FolderListing(const [], files);
 }
 
@@ -154,6 +157,7 @@ FolderListing listFolder(List<VaultEntry> all, String folder) {
   final folders = <String>{};
   final files = <VaultEntry>[];
   for (final e in all) {
+    if (isArchivedVersionPath(e.path)) continue;
     if (!e.path.startsWith(folder) || e.path == folder) continue;
     final rest = e.path.substring(folder.length);
     final slash = rest.indexOf('/');
@@ -161,7 +165,10 @@ FolderListing listFolder(List<VaultEntry> all, String folder) {
       files.add(e); // file trực tiếp
     } else {
       final name = rest.substring(0, slash);
-      if (folder == '/' && name == kTrashFolderName) continue;
+      if (folder == '/' &&
+          (name == kTrashFolderName || name == kVersionArchiveRootName)) {
+        continue;
+      }
       folders.add(name); // con gián tiếp -> chỉ lấy tên thư mục con cấp 1
     }
   }
@@ -174,6 +181,7 @@ DateTime folderMtime(List<VaultEntry> all, String folderPath) {
   DateTime? latest;
   VaultEntry? marker;
   for (final e in all) {
+    if (isArchivedVersionPath(e.path)) continue;
     if (e.path == folderPath && e.isDir) marker = e;
     if (e.path.startsWith(folderPath) && e.path != folderPath && !e.isDir) {
       if (latest == null || e.mtime.isAfter(latest)) latest = e.mtime;
@@ -185,6 +193,7 @@ DateTime folderMtime(List<VaultEntry> all, String folderPath) {
 int folderSize(List<VaultEntry> all, String folderPath) {
   var total = 0;
   for (final e in all) {
+    if (isArchivedVersionPath(e.path)) continue;
     if (e.path.startsWith(folderPath) && e.path != folderPath && !e.isDir) {
       total += e.size;
     }
@@ -202,12 +211,16 @@ Map<String, FolderStats> computeSubfolderStats(List<VaultEntry> all, String curr
   final epoch0 = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
   final stats = <String, ({int size, DateTime? latestFileMtime, DateTime? markerMtime})>{};
   for (final e in all) {
+    if (isArchivedVersionPath(e.path)) continue;
     if (!e.path.startsWith(currentFolder) || e.path == currentFolder) continue;
     final rest = e.path.substring(currentFolder.length);
     final slash = rest.indexOf('/');
     if (slash == -1) continue;
     final subName = rest.substring(0, slash);
-    if (currentFolder == '/' && subName == kTrashFolderName) continue;
+    if (currentFolder == '/' &&
+        (subName == kTrashFolderName || subName == kVersionArchiveRootName)) {
+      continue;
+    }
 
     final cur = stats[subName];
     if (e.isDir) {

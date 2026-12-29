@@ -62,3 +62,7 @@ android/app/*.jks
 android/app/*.keystore
 RELEASE_BODY.md
 /dist/
+
+# Local agent plans & specs
+docs/plans/
+docs/superpowers/

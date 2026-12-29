@@ -24,6 +24,7 @@ import '../services/file_export.dart';
 import '../services/file_intake.dart';
 import '../services/index_db.dart';
 import '../services/shared_vault_manager.dart';
+import '../services/telegram/channel_service.dart';
 import '../services/transfer_service.dart';
 import '../services/vault_service.dart';
 import '../settings/app_settings.dart';
@@ -65,18 +66,23 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   StreamSubscription<void>? _queueSub;
   bool _wakelockActive = false;
   bool _updateDialogScheduled = false;
+  int _switchGeneration = 0;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     final session = context.read<SessionProvider>();
-    _vaultProvider = VaultProvider(session.boot.db);
+    _vaultProvider = VaultProvider(
+      session.activeVaultDb,
+      activeChatId: session.activeVaultChatId,
+      activeVaultTitle: session.primaryVaultTitle,
+    );
     _driveUi = DriveUiProvider();
 
     _sharedVaultManager = SharedVaultManager(
       td: session.boot.td,
-      ownChatId: session.vault!.chatId,
+      ownChatId: session.primaryVaultChatId ?? session.vault!.chatId,
       userDataPath: session.boot.auth.databaseDirectory,
       dbFactory: session.boot.dbFactory,
     );
@@ -154,13 +160,179 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     super.dispose();
   }
 
-  Future<void> _enqueueUploads(List<(String, String)> picked) async {
+  List<SharedVaultInfo> _ownedVaults(
+    SessionProvider session,
+    SharedVaultProvider sv,
+  ) {
+    final primaryId = session.primaryVaultChatId ?? session.activeVaultChatId;
+    return [
+      if (primaryId != null)
+        SharedVaultInfo(
+          primaryId,
+          session.primaryVaultTitle,
+          canWrite: true,
+          isOwner: true,
+        ),
+      ...sv.ownedExtraVaults,
+    ];
+  }
+
+  void _bindActiveChannelListener(SessionProvider session) {
+    _channelSub?.cancel();
+    final ch = session.channel;
+    if (ch != null) {
+      _channelSub = ch.changes.stream.listen((_) => _vaultProvider.refresh());
+    }
+  }
+
+  Future<void> _switchOwnedVault(int chatId) async {
+    final gen = ++_switchGeneration;
+    final session = context.read<SessionProvider>();
+    final settings = context.read<AppSettingsProvider>();
+    try {
+      if (chatId == session.primaryVaultChatId) {
+        session.activatePrimaryVault();
+        _bindActiveChannelListener(session);
+        await _vaultProvider.switchVault(
+          session.accountDb,
+          chatId: chatId,
+          title: session.primaryVaultTitle,
+        );
+      } else {
+        final owned = await _sharedVaultManager.ensureOwnedVault(
+          chatId,
+          session.queue,
+          legacyTdApi: session.boot.legacyTdApi,
+        );
+        if (!mounted || gen != _switchGeneration || owned == null) return;
+        final title = _sharedVaultProvider.ownedExtraVaults
+                .where((v) => v.chatId == chatId)
+                .firstOrNull
+                ?.title ??
+            'Vault $chatId';
+        session.activateOwnedVault(
+          vaultService: owned.vault,
+          channelService: owned.channel,
+          db: owned.db,
+        );
+        _bindActiveChannelListener(session);
+        await _vaultProvider.switchVault(
+          owned.db,
+          chatId: chatId,
+          title: title,
+        );
+      }
+      if (!mounted || gen != _switchGeneration) return;
+      _driveUi.clearSearch();
+      _driveUi.clearSelection();
+      _driveUi.setSection(DriveSection.vault);
+    } catch (e) {
+      if (!mounted || gen != _switchGeneration) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(settings.t('action_failed', {'error': '$e'}))),
+      );
+    }
+  }
+
+  Future<void> _createOwnedVault() async {
+    final settings = context.read<AppSettingsProvider>();
+    final name = await showTextPromptDialog(
+      context,
+      title: settings.t('vault_create_title'),
+      validator: (v) {
+        final key = validateVaultEntryName(v);
+        return key == null ? null : settings.t(key);
+      },
+    );
+    if (!mounted || name == null || name.trim().isEmpty) return;
+    try {
+      final created = await _sharedVaultProvider.createOwnedVault(name.trim());
+      if (!mounted) return;
+      await _switchOwnedVault(created.chatId);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            settings.t('vault_created_snack', {'name': created.title}),
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(settings.t('action_failed', {'error': '$e'}))),
+      );
+    }
+  }
+
+  Future<void> _showOwnedVaultPicker() async {
+    final session = context.read<SessionProvider>();
+    final settings = context.read<AppSettingsProvider>();
+    final vaults = _ownedVaults(session, _sharedVaultProvider);
+    final activeId = session.activeVaultChatId;
+    final picked = await showAppOptionsSheet<String>(
+      context,
+      title: settings.t('vault_switch_title'),
+      options: [
+        for (final v in vaults)
+          AppSheetOption<String>(
+            value: 'vault:${v.chatId}',
+            icon: activeId == v.chatId
+                ? Icons.check_circle_rounded
+                : Icons.cloud_outlined,
+            label: v.title,
+            subtitle: v.chatId == session.primaryVaultChatId
+                ? settings.t('vault_primary_badge')
+                : null,
+          ),
+        AppSheetOption<String>(
+          value: 'create',
+          icon: Icons.add_rounded,
+          label: settings.t('vault_create_action'),
+        ),
+      ],
+    );
+    if (!mounted || picked == null) return;
+    if (picked == 'create') {
+      unawaited(_createOwnedVault());
+    } else if (picked.startsWith('vault:')) {
+      final id = int.tryParse(picked.substring('vault:'.length));
+      if (id != null) unawaited(_switchOwnedVault(id));
+    }
+  }
+
+  bool get _isInWritableSharedVault =>
+      _driveUi.section == DriveSection.sharedVaults &&
+      _sharedVaultProvider.activeVault?.canWrite == true;
+
+  Future<VaultService?> _activeUploadVault() async {
+    final session = context.read<SessionProvider>();
+    if (_driveUi.section == DriveSection.sharedVaults) {
+      final active = _sharedVaultProvider.activeVault;
+      if (active == null || !active.canWrite) return null;
+      return _sharedVaultManager.ensureWritableSharedVault(
+        active.chatId,
+        session.queue,
+        legacyTdApi: session.boot.legacyTdApi,
+      );
+    }
+    return session.vault;
+  }
+
+  String get _activeUploadFolder => _driveUi.section == DriveSection.sharedVaults
+      ? _sharedVaultProvider.currentFolder
+      : _vaultProvider.currentFolder;
+
+  Future<void> _enqueueUploads(
+    List<(String, String)> picked, {
+    VaultService? targetVault,
+  }) async {
     if (picked.isEmpty) return;
     final session = context.read<SessionProvider>();
     var queued = 0;
     for (final (local, dest) in picked) {
       if (!mounted) return;
-      final vault = session.vault;
+      final vault = targetVault ?? session.vault;
       if (vault == null) return;
       final digest = await sha256.bind(File(local).openRead()).first;
       final dup = await vault.checkDuplicate(digest.toString());
@@ -185,7 +357,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           continue;
         }
       }
-      final activeVault = session.vault;
+      final activeVault = targetVault ?? session.vault;
       if (!mounted || activeVault == null) {
         unawaited(cleanupStagedFile(local));
         return;
@@ -203,8 +375,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   Future<void> _uploadFiles() async {
     try {
-      final picked = await pickFiles(_vaultProvider.currentFolder);
-      await _enqueueUploads(picked);
+      final targetVault = await _activeUploadVault();
+      if (targetVault == null || !mounted) return;
+      final picked = await pickFiles(_activeUploadFolder);
+      await _enqueueUploads(picked, targetVault: targetVault);
     } on PlatformException catch (e) {
       if (!mounted) return;
       final settings = context.read<AppSettingsProvider>();
@@ -216,8 +390,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   Future<void> _uploadFolder() async {
     try {
-      final picked = await pickDirectory(_vaultProvider.currentFolder);
-      await _enqueueUploads(picked);
+      final targetVault = await _activeUploadVault();
+      if (targetVault == null || !mounted) return;
+      final picked = await pickDirectory(_activeUploadFolder);
+      await _enqueueUploads(picked, targetVault: targetVault);
     } on PlatformException catch (e) {
       if (!mounted) return;
       final settings = context.read<AppSettingsProvider>();
@@ -228,9 +404,11 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   }
 
   Future<void> _createFolderInCurrent() async {
-    final session = context.read<SessionProvider>();
     final settings = context.read<AppSettingsProvider>();
-    final parent = _vaultProvider.currentFolder;
+    final inShared = _driveUi.section == DriveSection.sharedVaults;
+    final targetVault = await _activeUploadVault();
+    if (targetVault == null || !mounted) return;
+    final parent = _activeUploadFolder;
     final name = await showTextPromptDialog(
       context,
       title: settings.t('new_folder_title'),
@@ -241,8 +419,12 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     );
     if (!mounted || name == null || name.isEmpty) return;
     try {
-      await session.vault!.createFolder('$parent$name/');
-      await _vaultProvider.refresh();
+      await targetVault.createFolder('$parent$name/');
+      if (inShared) {
+        await _sharedVaultProvider.refreshActiveVault();
+      } else {
+        await _vaultProvider.refresh();
+      }
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -259,7 +441,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       title: s['nav_new']!,
       subtitle: settings.t(
         'new_action_subtitle',
-        {'path': _vaultProvider.currentFolder},
+        {'path': _activeUploadFolder},
       ),
       options: [
         AppSheetOption<String>(
@@ -292,22 +474,25 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   Future<void> _handleDrop(DropDoneDetails detail) async {
     _driveUi.setDragHover(false);
-    final vp = _vaultProvider;
-    final session = context.read<SessionProvider>();
-    final vault = session.vault!;
+    if (_driveUi.section == DriveSection.sharedVaults && !_isInWritableSharedVault) {
+      return;
+    }
+    final vault = await _activeUploadVault();
+    if (vault == null || !mounted) return;
+    final destFolder = _activeUploadFolder;
     var queued = 0;
     try {
       for (final xfile in detail.files) {
         final f = File(xfile.path);
         if (f.statSync().type == FileSystemEntityType.directory) {
           for (final sub in Directory(xfile.path).listSync(recursive: true).whereType<File>()) {
-            final dest = destPathFor(sub.path, pickedRoot: xfile.path, destFolder: vp.currentFolder);
+            final dest = destPathFor(sub.path, pickedRoot: xfile.path, destFolder: destFolder);
             final staged = await stageLocalFile(sub.path);
             vault.enqueueUpload(File(staged), dest);
             queued++;
           }
         } else {
-          final dest = destPathFor(xfile.path, destFolder: vp.currentFolder);
+          final dest = destPathFor(xfile.path, destFolder: destFolder);
           final staged = await stageLocalFile(xfile.path);
           vault.enqueueUpload(File(staged), dest);
           queued++;
@@ -378,7 +563,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
     try {
       final result = await exportVaultFolder(
-        db: session.boot.db,
+        db: session.accountDb,
         vault: vault,
         folderPrefix: folderPath,
         onProgress: (current, total, name) {
@@ -437,7 +622,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     if (!mounted) return;
     try {
       final dest = await exportVaultEntry(
-        db: session.boot.db,
+        db: session.accountDb,
         vault: vault,
         entry: e,
         onDownloading: (task, done) async {
@@ -488,7 +673,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   Future<void> _pushPreview(VaultEntry e, String localPath, {required IndexDb entryDb}) async {
     final session = context.read<SessionProvider>();
     await entryDb.touchLastUsed(e.messageId);
-    final limit = await session.boot.db.getCacheLimitBytes();
+    final limit = await session.accountDb.getCacheLimitBytes();
     final cached = await entryDb.getCached();
     for (final victim in pickEvictions(cached, limitBytes: limit, protectedIds: {e.messageId})) {
       await entryDb.setLocalPath(victim.messageId, null);
@@ -520,7 +705,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     final vault = session.vault!;
     final localPath = e.localPath ?? await vault.readLocalPath(e.messageId);
     if (localPath != null && File(localPath).existsSync()) {
-      await _pushPreview(e, localPath, entryDb: session.boot.db);
+      await _pushPreview(e, localPath, entryDb: session.activeVaultDb);
       return;
     }
     if (!mounted) return;
@@ -533,7 +718,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   /// Menu «Xem trước» — tải về cache rồi mở preview.
   Future<void> _previewFile(VaultEntry e) {
     final session = context.read<SessionProvider>();
-    return _previewFileFrom(e, vault: session.vault!, entryDb: session.boot.db);
+    return _previewFileFrom(e, vault: session.vault!, entryDb: session.activeVaultDb);
   }
 
   Future<void> _previewSharedFile(int chatId, VaultEntry e) async {
@@ -624,6 +809,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             onSaveFile: _saveFile,
           );
         }
+        final session = context.watch<SessionProvider>();
+        final sv = context.watch<SharedVaultProvider>();
+        final ownedVaults = _ownedVaults(session, sv);
         return switch (ui.section) {
           DriveSection.vault => BrowserScreen(
               onOpenFile: _openFile,
@@ -633,12 +821,18 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               onCreateFolderInCurrent: _createFolderInCurrent,
               onUploadFiles: _uploadFiles,
               onUploadFolder: _uploadFolder,
+              ownedVaults: ownedVaults,
+              activeOwnedVaultId: session.activeVaultChatId,
+              onSwitchVaultPressed: _showOwnedVaultPicker,
             ),
           DriveSection.tags => const TagsScreen(showHeader: false),
           DriveSection.sharedVaults => SharedVaultScreen(
               showHeader: false,
               onDownload: _saveSharedFile,
               onPreview: _previewSharedFile,
+              onCreateFolder: _createFolderInCurrent,
+              onUploadFiles: _uploadFiles,
+              onUploadFolder: _uploadFolder,
             ),
           DriveSection.transfers =>
             const TransfersScreen(showAppBar: false, showHeader: false),
@@ -665,8 +859,12 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     ui.clearSelection();
     switch (tabId) {
       case AppTabSettings.tabVault:
+        final alreadyInVault =
+            ui.section == DriveSection.vault && !isTrashOrInTrash(vp.currentFolder);
         ui.setSection(DriveSection.vault);
-        vp.goTo('/');
+        if (alreadyInVault || isTrashOrInTrash(vp.currentFolder)) {
+          vp.goTo('/');
+        }
       case AppTabSettings.tabShared:
         ui.setSection(DriveSection.sharedVaults);
       case AppTabSettings.tabTags:
@@ -777,11 +975,19 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           final theme = Theme.of(context);
           final cs = theme.colorScheme;
           final isDark = theme.brightness == Brightness.dark;
+          final session = context.watch<SessionProvider>();
+          final ownedVaults = _ownedVaults(session, sv);
+          final isWritableShared = ui.section == DriveSection.sharedVaults &&
+              sv.activeVault?.canWrite == true;
+          final canUploadHere = (ui.section == DriveSection.vault &&
+                  !isTrashOrInTrash(vp.currentFolder)) ||
+              isWritableShared;
           final showFab = !wide &&
-              ui.section == DriveSection.vault &&
-              !ui.isSearching &&
-              !isTrashOrInTrash(vp.currentFolder) &&
-              ui.selectedMessageIds.isEmpty;
+              ((ui.section == DriveSection.vault &&
+                      !ui.isSearching &&
+                      !isTrashOrInTrash(vp.currentFolder) &&
+                      ui.selectedMessageIds.isEmpty) ||
+                  (isWritableShared && !ui.isSearching));
 
           final canPopRoute = !ui.isSearching &&
               ui.selectedMessageIds.isEmpty &&
@@ -816,7 +1022,13 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             },
             child: Scaffold(
               drawer: (!wide && !compact)
-                  ? DriveSidebarDrawer(onNewPressed: _showNewActionSheet)
+                  ? DriveSidebarDrawer(
+                      onNewPressed: canUploadHere ? _showNewActionSheet : null,
+                      ownedVaults: ownedVaults,
+                      activeOwnedVaultId: session.activeVaultChatId,
+                      onSelectOwnedVault: _switchOwnedVault,
+                      onCreateOwnedVault: _createOwnedVault,
+                    )
                   : null,
               bottomNavigationBar: compact
                   ? ClipRect(
@@ -875,13 +1087,22 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                     )
                   : null,
               body: DropTarget(
-                onDragEntered: (_) => _driveUi.setDragHover(true),
+                onDragEntered: (_) {
+                  if (canUploadHere) _driveUi.setDragHover(true);
+                },
                 onDragExited: (_) => _driveUi.setDragHover(false),
                 onDragDone: _handleDrop,
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    if (wide) DriveSidebar(onNewPressed: _showNewActionSheet),
+                    if (wide)
+                      DriveSidebar(
+                        onNewPressed: canUploadHere ? _showNewActionSheet : null,
+                        ownedVaults: ownedVaults,
+                        activeOwnedVaultId: session.activeVaultChatId,
+                        onSelectOwnedVault: _switchOwnedVault,
+                        onCreateOwnedVault: _createOwnedVault,
+                      ),
                     Expanded(
                       child: Stack(
                         children: [
@@ -901,7 +1122,11 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                                     onCompactMenuPressed: () => showVaultMenuSheet(
                                       ctx,
                                       onOpenTransfers: openTransfers,
-                                      onNewPressed: _showNewActionSheet,
+                                      onNewPressed: canUploadHere ? _showNewActionSheet : null,
+                                      ownedVaults: ownedVaults,
+                                      activeOwnedVaultId: session.activeVaultChatId,
+                                      onSelectOwnedVault: _switchOwnedVault,
+                                      onCreateOwnedVault: _createOwnedVault,
                                     ),
                                     showMenuButton: !compact && !wide,
                                     onMenuPressed: () =>

@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 
 import '../models/vault_entry.dart';
 import '../utils/entry_name.dart';
+import '../utils/version_archive.dart';
 import 'index_db.dart';
 import 'save_as_access.dart';
 import 'transfer_service.dart';
@@ -21,7 +22,12 @@ class FolderExportResult {
 /// Mọi file (không gồm marker thư mục) trong [folderPrefix] và cây con.
 List<VaultEntry> filesInVaultFolder(List<VaultEntry> all, String folderPrefix) {
   assert(folderPrefix.endsWith('/'));
-  return all.where((e) => !e.isDir && e.path.startsWith(folderPrefix)).toList()
+  return all
+      .where((e) =>
+          !e.isDir &&
+          !isArchivedVersionPath(e.path) &&
+          e.path.startsWith(folderPrefix))
+      .toList()
     ..sort((a, b) => a.path.compareTo(b.path));
 }
 
@@ -145,7 +151,7 @@ Future<FolderExportResult?> exportVaultFolder({
   void Function(TransferTask task, Future<void> done)? onDownloading,
 }) async {
   assert(folderPrefix.endsWith('/'));
-  final files = filesInVaultFolder(await db.getAll(), folderPrefix);
+  final files = filesInVaultFolder(await vault.db.getAll(), folderPrefix);
   if (files.isEmpty) {
     throw StateError('Thư mục không có file để lưu');
   }

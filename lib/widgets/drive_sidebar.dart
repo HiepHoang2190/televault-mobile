@@ -5,14 +5,26 @@ import '../providers/app_settings_provider.dart';
 import '../providers/drive_ui_provider.dart';
 import '../providers/session_provider.dart';
 import '../providers/vault_provider.dart';
+import '../services/telegram/channel_service.dart';
 import '../utils/trash.dart';
 import 'account_footer.dart';
 import 'app_ui_components.dart';
 
 class DriveSidebar extends StatelessWidget {
   final VoidCallback? onNewPressed;
+  final List<SharedVaultInfo> ownedVaults;
+  final int? activeOwnedVaultId;
+  final ValueChanged<int>? onSelectOwnedVault;
+  final VoidCallback? onCreateOwnedVault;
 
-  const DriveSidebar({super.key, this.onNewPressed});
+  const DriveSidebar({
+    super.key,
+    this.onNewPressed,
+    this.ownedVaults = const [],
+    this.activeOwnedVaultId,
+    this.onSelectOwnedVault,
+    this.onCreateOwnedVault,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -97,6 +109,20 @@ class DriveSidebar extends StatelessWidget {
                   selected: ui.section == DriveSection.vault &&
                       !ui.isSearching &&
                       !isTrashOrInTrash(vp.currentFolder),
+                  trailing: onCreateOwnedVault != null
+                      ? IconButton(
+                          key: const ValueKey<String>('sidebar-create-vault-btn'),
+                          icon: const Icon(Icons.add_rounded, size: 18),
+                          tooltip: s['vault_create_action'],
+                          visualDensity: VisualDensity.compact,
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+                          onPressed: () {
+                            _closeDrawerIfOpen(context);
+                            onCreateOwnedVault!();
+                          },
+                        )
+                      : null,
                   onTap: () {
                     ui.clearSearch();
                     ui.clearSelection();
@@ -105,6 +131,20 @@ class DriveSidebar extends StatelessWidget {
                     _closeDrawerIfOpen(context);
                   },
                 ),
+                if (ownedVaults.length > 1 && onSelectOwnedVault != null)
+                  for (final v in ownedVaults)
+                    _VaultSubTile(
+                      key: ValueKey<String>('sidebar-owned-vault-${v.chatId}'),
+                      label: v.title,
+                      selected: ui.section == DriveSection.vault &&
+                          !ui.isSearching &&
+                          !isTrashOrInTrash(vp.currentFolder) &&
+                          activeOwnedVaultId == v.chatId,
+                      onTap: () {
+                        _closeDrawerIfOpen(context);
+                        onSelectOwnedVault!(v.chatId);
+                      },
+                    ),
                 _NavTile(
                   icon: Icons.label_outline,
                   selectedIcon: Icons.label_rounded,
@@ -200,12 +240,31 @@ class DriveSidebar extends StatelessWidget {
 
 class DriveSidebarDrawer extends StatelessWidget {
   final VoidCallback? onNewPressed;
+  final List<SharedVaultInfo> ownedVaults;
+  final int? activeOwnedVaultId;
+  final ValueChanged<int>? onSelectOwnedVault;
+  final VoidCallback? onCreateOwnedVault;
 
-  const DriveSidebarDrawer({super.key, this.onNewPressed});
+  const DriveSidebarDrawer({
+    super.key,
+    this.onNewPressed,
+    this.ownedVaults = const [],
+    this.activeOwnedVaultId,
+    this.onSelectOwnedVault,
+    this.onCreateOwnedVault,
+  });
 
   @override
   Widget build(BuildContext context) {
-    return Drawer(child: DriveSidebar(onNewPressed: onNewPressed));
+    return Drawer(
+      child: DriveSidebar(
+        onNewPressed: onNewPressed,
+        ownedVaults: ownedVaults,
+        activeOwnedVaultId: activeOwnedVaultId,
+        onSelectOwnedVault: onSelectOwnedVault,
+        onCreateOwnedVault: onCreateOwnedVault,
+      ),
+    );
   }
 }
 
@@ -221,6 +280,7 @@ class _NavTile extends StatelessWidget {
   final IconData selectedIcon;
   final String label;
   final bool selected;
+  final Widget? trailing;
   final VoidCallback onTap;
 
   const _NavTile({
@@ -228,6 +288,7 @@ class _NavTile extends StatelessWidget {
     required this.selectedIcon,
     required this.label,
     required this.selected,
+    this.trailing,
     required this.onTap,
   });
 
@@ -266,10 +327,76 @@ class _NavTile extends StatelessWidget {
               color: selected ? cs.primary : cs.onSurface,
             ),
           ),
+          trailing: trailing,
           contentPadding: const EdgeInsets.symmetric(horizontal: 12),
           visualDensity: VisualDensity.compact,
           minLeadingWidth: 24,
           onTap: onTap,
+        ),
+      ),
+    );
+  }
+}
+
+class _VaultSubTile extends StatelessWidget {
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  const _VaultSubTile({
+    super.key,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final brightness = theme.brightness;
+    final bg = selected
+        ? AppUiTokens.softPrimaryFill(cs, brightness)
+        : Colors.transparent;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 1, 8, 1),
+      child: Material(
+        color: bg,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: BorderSide(
+            color: selected
+                ? AppUiTokens.softPrimaryBorder(cs, brightness)
+                : Colors.transparent,
+          ),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            child: Row(
+              children: [
+                Icon(
+                  selected ? Icons.cloud_done_rounded : Icons.cloud_outlined,
+                  size: 15,
+                  color: selected ? cs.primary : cs.onSurfaceVariant,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                      color: selected ? cs.primary : cs.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );

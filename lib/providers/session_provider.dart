@@ -42,8 +42,19 @@ class SessionProvider extends ChangeNotifier {
   int _bootGeneration = 0;
   VaultService? vault;
   ChannelService? channel;
+  VaultService? _primaryVault;
+  ChannelService? _primaryChannel;
+  int? _primaryVaultChatId;
+  String _primaryVaultTitle = 'TeleVault Storage';
+  IndexDb? _activeVaultDb;
   final queue = TransferQueue();
   final void Function(IndexDb db)? onSettingsReady;
+
+  IndexDb get accountDb => boot.db;
+  IndexDb get activeVaultDb => _activeVaultDb ?? boot.db;
+  int? get primaryVaultChatId => _primaryVaultChatId;
+  String get primaryVaultTitle => _primaryVaultTitle;
+  int? get activeVaultChatId => vault?.chatId;
 
   final TelegramApiCredentialsStore _credentialsStore;
   final SessionBootstrapper _bootstrapper;
@@ -207,7 +218,15 @@ class SessionProvider extends ChangeNotifier {
     }
     await _changesSub?.cancel();
     _changesSub = null;
-    await channel?.dispose();
+    await _primaryChannel?.dispose();
+    if (!identical(channel, _primaryChannel)) {
+      await channel?.dispose();
+    }
+    _primaryChannel = null;
+    _primaryVault = null;
+    _primaryVaultChatId = null;
+    _primaryVaultTitle = 'TeleVault Storage';
+    _activeVaultDb = null;
     channel = null;
     vault = null;
     scannedCount = 0;
@@ -306,6 +325,19 @@ class SessionProvider extends ChangeNotifier {
           chatId: chatId,
           legacyTdApi: boot.legacyTdApi,
         );
+        _primaryChannel = ch;
+        _primaryVault = vault;
+        _primaryVaultChatId = chatId;
+        _activeVaultDb = boot.db;
+        try {
+          final chat = await boot.td.send({'@type': 'getChat', 'chat_id': chatId});
+          final title = (chat['title'] as String?)?.trim();
+          if (title != null && title.isNotEmpty) {
+            _primaryVaultTitle = title;
+          }
+        } catch (_) {
+          // Keep default title when getChat is unavailable.
+        }
         await vault!.resumePendingJournal();
         if (gen != _syncGeneration || _disposed) return;
         await vault!.resolveConflictsNow();
@@ -348,6 +380,35 @@ class SessionProvider extends ChangeNotifier {
           './tool/run_dev.sh';
     }
     return s;
+  }
+
+  void activateOwnedVault({
+    required VaultService vaultService,
+    required ChannelService channelService,
+    required IndexDb db,
+  }) {
+    vault = vaultService;
+    channel = channelService;
+    _activeVaultDb = db;
+    _changesSub?.cancel();
+    _changesSub = channelService.changes.stream.listen((_) {
+      vault?.resolveConflictsNow();
+    });
+    _safeNotify();
+  }
+
+  void activatePrimaryVault() {
+    final pv = _primaryVault;
+    final pc = _primaryChannel;
+    if (pv == null || pc == null) return;
+    vault = pv;
+    channel = pc;
+    _activeVaultDb = boot.db;
+    _changesSub?.cancel();
+    _changesSub = pc.changes.stream.listen((_) {
+      vault?.resolveConflictsNow();
+    });
+    _safeNotify();
   }
 
   Future<void> submitPhone(String v) => _guard(() => boot.auth.submitPhone(v));

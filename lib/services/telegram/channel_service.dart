@@ -4,6 +4,7 @@ import '../../models/caption_codec.dart';
 import '../../models/vault_entry.dart';
 import '../index_db.dart';
 import 'td_client.dart';
+import 'vault_permissions.dart';
 
 const vaultMarker = '#televault-v1';
 
@@ -11,7 +12,14 @@ const vaultMarker = '#televault-v1';
 class SharedVaultInfo {
   final int chatId;
   final String title;
-  const SharedVaultInfo(this.chatId, this.title);
+  final bool canWrite;
+  final bool isOwner;
+  const SharedVaultInfo(
+    this.chatId,
+    this.title, {
+    this.canWrite = false,
+    this.isOwner = false,
+  });
 }
 
 class ChannelService {
@@ -65,10 +73,27 @@ class ChannelService {
     _updatesSub = null;
   }
 
-  Future<int> createVaultChannel() async {
+  static Future<Map<String, dynamic>?> _tryGetSupergroupStatus(
+    TdSender td,
+    int supergroupId,
+  ) async {
+    try {
+      final sg = await td.send({
+        '@type': 'getSupergroup',
+        'supergroup_id': supergroupId,
+      });
+      return sg['status'] as Map<String, dynamic>?;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<int> createVaultChannel({String title = 'TeleVault Storage'}) async {
+    final trimmed = title.trim();
+    final safeTitle = trimmed.isEmpty ? 'TeleVault Storage' : trimmed;
     final chat = await _td.send({
       '@type': 'createNewSupergroupChat',
-      'title': 'TeleVault Storage',
+      'title': safeTitle,
       'is_channel': true,
       'description': 'Kho file TeleVault — không xoá kênh này. $vaultMarker',
     });
@@ -81,9 +106,12 @@ class ChannelService {
       final chat = await _td.send({'@type': 'getChat', 'chat_id': chatId});
       final type = chat['type'] as Map<String, dynamic>?;
       if (type?['@type'] != 'chatTypeSupergroup' || type?['is_channel'] != true) continue;
+      final supergroupId = type!['supergroup_id'] as int;
+      final status = await _tryGetSupergroupStatus(_td, supergroupId);
+      if (status != null && !isCreatorSupergroupStatus(status)) continue;
       final full = await _td.send({
         '@type': 'getSupergroupFullInfo',
-        'supergroup_id': type!['supergroup_id'],
+        'supergroup_id': supergroupId,
       });
       if ((full['description'] as String? ?? '').contains(vaultMarker)) {
         return chatId as int;
@@ -97,9 +125,12 @@ class ChannelService {
       final chat = await _td.send({'@type': 'getChat', 'chat_id': chatId});
       final type = chat['type'] as Map<String, dynamic>?;
       if (type?['@type'] != 'chatTypeSupergroup' || type?['is_channel'] != true) return false;
+      final supergroupId = type!['supergroup_id'] as int;
+      final status = await _tryGetSupergroupStatus(_td, supergroupId);
+      if (status != null && !isCreatorSupergroupStatus(status)) return false;
       final full = await _td.send({
         '@type': 'getSupergroupFullInfo',
-        'supergroup_id': type!['supergroup_id'],
+        'supergroup_id': supergroupId,
       });
       return (full['description'] as String? ?? '').contains(vaultMarker);
     } catch (_) {
@@ -358,7 +389,19 @@ class ChannelService {
         final title = (chat['title'] as String?) ?? 'Vault $chatId';
         if (description.contains(vaultMarker) ||
             title.contains(vaultMarker)) {
-          results.add(SharedVaultInfo(chatId as int, title));
+          final status = await _tryGetSupergroupStatus(
+            td,
+            type['supergroup_id'] as int,
+          );
+          if (status != null && isRemovedSupergroupStatus(status)) continue;
+          final canWrite = isWritableSupergroupStatus(status);
+          final isOwner = isCreatorSupergroupStatus(status);
+          results.add(SharedVaultInfo(
+            chatId as int,
+            title,
+            canWrite: canWrite,
+            isOwner: isOwner,
+          ));
         }
       } catch (_) {
         // skip inaccessible chats

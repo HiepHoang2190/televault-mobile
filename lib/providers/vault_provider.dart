@@ -5,14 +5,35 @@ import '../models/vault_tree.dart';
 import '../services/index_db.dart';
 
 class VaultProvider extends ChangeNotifier {
-  final IndexDb db;
+  IndexDb _db;
+  IndexDb get db => _db;
+  int? activeChatId;
+  String activeVaultTitle = 'My Vault';
   String currentFolder = '/';
   List<VaultEntry> _all = [];
   FolderListing listing = const FolderListing([], []);
   List<StoryFolder> _stories = const [];
   final expandedFolders = <String>{};
 
-  VaultProvider(this.db);
+  VaultProvider(this._db, {this.activeChatId, this.activeVaultTitle = 'My Vault'});
+
+  Future<void> switchVault(
+    IndexDb newDb, {
+    required int chatId,
+    required String title,
+  }) async {
+    _refreshGeneration++;
+    _db = newDb;
+    activeChatId = chatId;
+    activeVaultTitle = title;
+    currentFolder = '/';
+    scope = BrowseScope.folders;
+    expandedFolders.clear();
+    _all = [];
+    _stories = const [];
+    listing = const FolderListing([], []);
+    await refresh();
+  }
 
   List<VaultEntry> get allEntries => _all;
 
@@ -58,6 +79,7 @@ class VaultProvider extends ChangeNotifier {
 
   BrowseScope scope = BrowseScope.folders;
   bool _disposed = false;
+  int _refreshGeneration = 0;
 
   void _safeNotify() {
     if (!_disposed) notifyListeners();
@@ -91,8 +113,11 @@ class VaultProvider extends ChangeNotifier {
   }
 
   Future<void> refresh() async {
-    _all = await db.getAll();
-    if (_disposed) return;
+    final gen = ++_refreshGeneration;
+    final targetDb = _db;
+    final loaded = await targetDb.getAll();
+    if (_disposed || gen != _refreshGeneration) return;
+    _all = loaded;
     _updateListing();
     _safeNotify();
   }

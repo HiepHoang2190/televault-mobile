@@ -23,7 +23,7 @@ class _SearchScreenState extends State<SearchScreen> {
   Map<String, List<String>> _folderTags = {};
 
   Future<void> _run() async {
-    final db = context.read<SessionProvider>().boot.db;
+    final db = context.read<SessionProvider>().activeVaultDb;
     _allTags = await db.allTags();
     _folderTags = await db.folderTagsIndex();
     _results = (_query.isEmpty && _selectedTags.isEmpty)

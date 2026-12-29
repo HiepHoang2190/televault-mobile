@@ -43,7 +43,8 @@ class SharedVaultProvider extends ChangeNotifier {
     super.dispose();
   }
 
-  List<SharedVaultInfo> get vaults => manager.discoveredVaults;
+  List<SharedVaultInfo> get vaults => manager.sharedOnlyVaults;
+  List<SharedVaultInfo> get ownedExtraVaults => manager.ownedExtraVaults;
   int? get activeVaultId => _activeVaultId;
   SharedVaultInfo? get activeVault {
     if (_activeVaultId == null) return null;
@@ -92,6 +93,14 @@ class SharedVaultProvider extends ChangeNotifier {
       }
     }
   }
+
+  Future<SharedVaultInfo> createOwnedVault(String title) async {
+    final created = await manager.createOwnedVault(title);
+    if (!_disposed) notifyListeners();
+    return created;
+  }
+
+  Future<void> refreshActiveVault() => _refreshListingFromDb();
 
   Future<void> openVault(int chatId) async {
     if (_activeVaultId == chatId) return;

@@ -1,6 +1,7 @@
 import 'package:collection/collection.dart';
 
 import '../models/vault_entry.dart';
+import '../utils/version_archive.dart';
 
 class ConflictFix {
   final VaultEntry entry;
@@ -35,7 +36,10 @@ class RetagStep {
 
 List<ConflictFix> resolvePathConflicts(List<VaultEntry> entries, {required DateTime today}) {
   final fixes = <ConflictFix>[];
-  final byPath = groupBy(entries.where((e) => !e.isDir), (VaultEntry e) => e.path);
+  final byPath = groupBy(
+    entries.where((e) => !e.isDir && !isArchivedVersionPath(e.path)),
+    (VaultEntry e) => e.path,
+  );
   final date =
       '${today.year.toString().padLeft(4, '0')}-${today.month.toString().padLeft(2, '0')}-${today.day.toString().padLeft(2, '0')}';
   for (final group in byPath.values.where((g) => g.length > 1)) {

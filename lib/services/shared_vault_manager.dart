@@ -9,9 +9,11 @@ import '../models/vault_tree.dart';
 import '../utils/folder_tags.dart';
 import '../utils/search_text.dart';
 import '../utils/trash.dart';
+import '../utils/version_archive.dart';
 import 'index_db.dart';
 import 'telegram/channel_service.dart';
 import 'telegram/td_client.dart';
+import 'telegram/vault_permissions.dart';
 import 'transfer_service.dart';
 import 'vault_service.dart';
 
@@ -57,6 +59,12 @@ class SharedVaultManager {
 
   List<SharedVaultInfo> get discoveredVaults => List.unmodifiable(_vaults);
 
+  List<SharedVaultInfo> get ownedExtraVaults =>
+      List.unmodifiable(_vaults.where((v) => v.isOwner));
+
+  List<SharedVaultInfo> get sharedOnlyVaults =>
+      List.unmodifiable(_vaults.where((v) => !v.isOwner));
+
   List<int> _listKnownSharedChatIds() {
     final root = Directory(p.join(_userDataPath, 'shared-vaults'));
     if (!root.existsSync()) return [];
@@ -77,17 +85,34 @@ class SharedVaultManager {
       if (type?['@type'] != 'chatTypeSupergroup' || type?['is_channel'] != true) {
         return prev;
       }
+      final supergroupId = type!['supergroup_id'] as int;
+      bool canWrite = prev?.canWrite ?? false;
+      bool isOwner = prev?.isOwner ?? false;
+      try {
+        final sg = await _td.send({
+          '@type': 'getSupergroup',
+          'supergroup_id': supergroupId,
+        });
+        final status = sg['status'] as Map<String, dynamic>?;
+        if (status != null) {
+          if (isRemovedSupergroupStatus(status)) return null;
+          canWrite = isWritableSupergroupStatus(status);
+          isOwner = isCreatorSupergroupStatus(status);
+        }
+      } catch (_) {
+        // Keep previous permissions when status lookup is unavailable.
+      }
       final full = await _td.send({
         '@type': 'getSupergroupFullInfo',
-        'supergroup_id': type!['supergroup_id'],
+        'supergroup_id': supergroupId,
       });
       final description = (full['description'] as String?) ?? '';
       final title = (chat['title'] as String?) ?? prev?.title ?? 'Vault $chatId';
       if (description.contains(vaultMarker) || title.contains(vaultMarker)) {
-        return SharedVaultInfo(chatId, title);
+        return SharedVaultInfo(chatId, title, canWrite: canWrite, isOwner: isOwner);
       }
       if (prev != null || _listKnownSharedChatIds().contains(chatId)) {
-        return SharedVaultInfo(chatId, title);
+        return SharedVaultInfo(chatId, title, canWrite: canWrite, isOwner: isOwner);
       }
       return null;
     } catch (_) {
@@ -214,7 +239,7 @@ class SharedVaultManager {
     final all = await inst.db.getAll();
     final folderTags = await inst.db.folderTagsIndex();
     return all
-        .where((e) => !e.isDir && !isInTrash(e.path))
+        .where((e) => !e.isDir && !isInTrash(e.path) && !isArchivedVersionPath(e.path))
         .where((e) => entryMatchesSearch(
             e.path, effectiveTagsForPath(e.path, folderTags), query))
         .toList()
@@ -226,7 +251,9 @@ class SharedVaultManager {
     final inst = _instances[chatId];
     if (inst == null) return 0;
     final all = await inst.db.getAll();
-    return all.where((e) => !e.isDir && !isInTrash(e.path)).length;
+    return all
+        .where((e) => !e.isDir && !isInTrash(e.path) && !isArchivedVersionPath(e.path))
+        .length;
   }
 
   /// Get all entries for a shared vault (for folder mtime/size calculations).
@@ -238,6 +265,64 @@ class SharedVaultManager {
 
   /// Returns the [IndexDb] for an initialized shared vault, or null if not yet opened.
   IndexDb? dbFor(int chatId) => _instances[chatId]?.db;
+
+  /// Returns the [ChannelService] for an initialized vault, or null if not yet opened.
+  ChannelService? channelFor(int chatId) => _instances[chatId]?.channel;
+
+  /// Creates a new Telegram channel marked with `#televault-v1` owned by the current user.
+  Future<SharedVaultInfo> createOwnedVault(String title) async {
+    final trimmed = title.trim();
+    if (trimmed.isEmpty) {
+      throw ArgumentError.value(title, 'title', 'Vault title cannot be empty');
+    }
+    final chat = await _td.send({
+      '@type': 'createNewSupergroupChat',
+      'title': trimmed,
+      'is_channel': true,
+      'description': 'Kho file TeleVault — không xoá kênh này. $vaultMarker',
+    });
+    final chatId = chat['id'] as int;
+    final info = SharedVaultInfo(chatId, trimmed, canWrite: true, isOwner: true);
+    _vaults = [
+      ..._vaults.where((v) => v.chatId != chatId),
+      info,
+    ];
+    final inst = await _ensureInstance(chatId);
+    inst.channel.listenUpdates(chatId);
+    inst.scanned = true;
+    inst.changesSub?.cancel();
+    inst.changesSub = inst.channel.changes.stream.listen((_) => _notifyChanges());
+    _notifyChanges();
+    return info;
+  }
+
+  /// Ensures an extra owned personal vault is scanned and returns its full-privilege services.
+  Future<({IndexDb db, ChannelService channel, VaultService vault})?> ensureOwnedVault(
+    int chatId,
+    TransferQueue queue, {
+    bool legacyTdApi = true,
+  }) async {
+    final info = _vaults.where((v) => v.chatId == chatId).firstOrNull;
+    if (info == null || !info.isOwner) return null;
+    await scanVault(chatId);
+    final inst = _instances[chatId];
+    if (inst == null) return null;
+    final service = vaultServiceFor(chatId, queue, legacyTdApi: legacyTdApi);
+    if (service == null) return null;
+    return (db: inst.db, channel: inst.channel, vault: service);
+  }
+
+  /// Ensures a writable shared vault is scanned and returns its upload-capable [VaultService].
+  Future<VaultService?> ensureWritableSharedVault(
+    int chatId,
+    TransferQueue queue, {
+    bool legacyTdApi = true,
+  }) async {
+    final info = _vaults.where((v) => v.chatId == chatId).firstOrNull;
+    if (info == null || !info.canWrite) return null;
+    await scanVault(chatId);
+    return vaultServiceFor(chatId, queue, legacyTdApi: legacyTdApi);
+  }
 
   /// Returns a [VaultService] scoped to [chatId] using the shared [queue].
   VaultService? vaultServiceFor(

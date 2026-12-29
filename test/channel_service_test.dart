@@ -316,5 +316,78 @@ void main() {
       expect(results.length, 1);
       expect(results[0].chatId, 200);
     });
+
+    test('createVaultChannel accepts custom title', () async {
+      final mock = ScriptedTd();
+      mock.responses['createNewSupergroupChat'] = [
+        {'@type': 'chat', 'id': -500},
+      ];
+      final localSvc = ChannelService(mock, db);
+      final chatId = await localSvc.createVaultChannel(title: 'Manga Vault');
+      expect(chatId, -500);
+      final req = mock.sent.singleWhere((r) => r['@type'] == 'createNewSupergroupChat');
+      expect(req['title'], 'Manga Vault');
+      expect((req['description'] as String).contains(vaultMarker), isTrue);
+    });
+
+    test('findVaultChannel skips non-creator channels', () async {
+      final mock = ScriptedTd();
+      mock.responses['getChats'] = [
+        {'chat_ids': [200, 300]},
+      ];
+      mock.responses['getChat'] = [
+        {'id': 200, 'title': 'Friend Vault', 'type': {'@type': 'chatTypeSupergroup', 'is_channel': true, 'supergroup_id': 20}},
+        {'id': 300, 'title': 'My Vault', 'type': {'@type': 'chatTypeSupergroup', 'is_channel': true, 'supergroup_id': 30}},
+      ];
+      mock.responses['getSupergroup'] = [
+        {'status': {'@type': 'chatMemberStatusMember'}},
+        {'status': {'@type': 'chatMemberStatusCreator'}},
+      ];
+      mock.responses['getSupergroupFullInfo'] = [
+        {'description': 'TeleVault $vaultMarker'},
+      ];
+      final localSvc = ChannelService(mock, db);
+      final found = await localSvc.findVaultChannel();
+      expect(found, 300);
+    });
+
+    test('findAllVaultChannels classifies isOwner/canWrite and skips removed channels', () async {
+      final mock = ScriptedTd();
+      mock.responses['getChats'] = [
+        {'chat_ids': [200, 300, 400, 500]},
+      ];
+      mock.responses['getChat'] = [
+        {'id': 200, 'title': 'Extra Owned', 'type': {'@type': 'chatTypeSupergroup', 'is_channel': true, 'supergroup_id': 20}},
+        {'id': 300, 'title': 'Writable Shared', 'type': {'@type': 'chatTypeSupergroup', 'is_channel': true, 'supergroup_id': 30}},
+        {'id': 400, 'title': 'Readonly Shared', 'type': {'@type': 'chatTypeSupergroup', 'is_channel': true, 'supergroup_id': 40}},
+        {'id': 500, 'title': 'Left Vault', 'type': {'@type': 'chatTypeSupergroup', 'is_channel': true, 'supergroup_id': 50}},
+      ];
+      mock.responses['getSupergroupFullInfo'] = [
+        {'description': vaultMarker},
+        {'description': vaultMarker},
+        {'description': vaultMarker},
+        {'description': vaultMarker},
+      ];
+      mock.responses['getSupergroup'] = [
+        {'status': {'@type': 'chatMemberStatusCreator'}},
+        {'status': {'@type': 'chatMemberStatusAdministrator', 'rights': {'can_post_messages': true}}},
+        {'status': {'@type': 'chatMemberStatusMember'}},
+        {'status': {'@type': 'chatMemberStatusLeft'}},
+      ];
+
+      final results = await ChannelService.findAllVaultChannels(mock, 100);
+      expect(results.length, 3);
+      expect(results[0].chatId, 200);
+      expect(results[0].isOwner, isTrue);
+      expect(results[0].canWrite, isTrue);
+
+      expect(results[1].chatId, 300);
+      expect(results[1].isOwner, isFalse);
+      expect(results[1].canWrite, isTrue);
+
+      expect(results[2].chatId, 400);
+      expect(results[2].isOwner, isFalse);
+      expect(results[2].canWrite, isFalse);
+    });
   });
 }

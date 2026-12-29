@@ -472,7 +472,7 @@ class VaultService {
   (TransferTask, Future<void>) enqueueUpload(File local, String destPath) {
     final label = destPath.substring(destPath.lastIndexOf('/') + 1);
     final task = _attachTaskCallbacks(TransferTask(
-      id: 'up:${DateTime.now().microsecondsSinceEpoch}_${++_taskSeq}',
+      id: 'up:${chatId}_${DateTime.now().microsecondsSinceEpoch}_${++_taskSeq}',
       kind: TransferKind.upload,
       label: label,
       localPath: local.path,

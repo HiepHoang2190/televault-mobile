@@ -9,6 +9,7 @@ import '../providers/app_settings_provider.dart';
 import '../providers/drive_ui_provider.dart';
 import '../providers/session_provider.dart';
 import '../providers/vault_provider.dart';
+import '../services/telegram/channel_service.dart';
 import '../services/telegram/td_client.dart';
 import '../services/vault_service.dart';
 import '../utils/entry_name.dart';
@@ -32,6 +33,9 @@ class BrowserScreen extends StatefulWidget {
   final VoidCallback onCreateFolderInCurrent;
   final VoidCallback onUploadFiles;
   final VoidCallback onUploadFolder;
+  final List<SharedVaultInfo> ownedVaults;
+  final int? activeOwnedVaultId;
+  final VoidCallback? onSwitchVaultPressed;
 
   const BrowserScreen({
     super.key,
@@ -42,6 +46,9 @@ class BrowserScreen extends StatefulWidget {
     required this.onCreateFolderInCurrent,
     required this.onUploadFiles,
     required this.onUploadFolder,
+    this.ownedVaults = const [],
+    this.activeOwnedVaultId,
+    this.onSwitchVaultPressed,
   });
 
   @override
@@ -175,7 +182,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
     final vault = context.read<SessionProvider>().vault!;
     final folder = await pickVaultFolder(
       context,
-      db: context.read<SessionProvider>().boot.db,
+      db: context.read<SessionProvider>().activeVaultDb,
       initial: entries.first.parent,
     );
     if (folder == null) return;
@@ -189,7 +196,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
     final settings = context.read<AppSettingsProvider>();
     final destParent = await pickVaultFolder(
       context,
-      db: context.read<SessionProvider>().boot.db,
+      db: context.read<SessionProvider>().activeVaultDb,
       initial: '/',
       excludeFolder: folderPath,
     );
@@ -293,7 +300,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
           final vault = session.vault;
           if (ok && mounted && vault != null) await vault.deleteFolder(folderPath);
         case 'tags':
-          final db = session.boot.db;
+          final db = session.activeVaultDb;
           final index = await db.folderTagsIndex();
           final current = index[folderPath] ?? const <String>[];
           final known = await db.allTagNames();
@@ -667,6 +674,14 @@ class _BrowserScreenState extends State<BrowserScreen> {
     final viewMode = ui.viewMode;
     final showBreadcrumb =
         vp.scope == BrowseScope.folders && vp.currentFolder != '/';
+    final showVaultPill = widget.ownedVaults.length > 1 &&
+        !isTrashOrInTrash(vp.currentFolder) &&
+        widget.onSwitchVaultPressed != null;
+    final activeVaultTitle = widget.ownedVaults
+            .where((v) => v.chatId == widget.activeOwnedVaultId)
+            .firstOrNull
+            ?.title ??
+        vp.activeVaultTitle;
 
     if (_lastFolder != vp.currentFolder) {
       _lastFolder = vp.currentFolder;
@@ -678,6 +693,25 @@ class _BrowserScreenState extends State<BrowserScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (showVaultPill) ...[
+          Material(
+            color: Theme.of(context).colorScheme.surface,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: AppCapsulePill(
+                  key: const ValueKey<String>('browser-vault-switcher-pill'),
+                  icon: Icons.cloud_done_outlined,
+                  label: activeVaultTitle,
+                  active: true,
+                  onTap: widget.onSwitchVaultPressed,
+                ),
+              ),
+            ),
+          ),
+          if (!showBreadcrumb) const Divider(height: 1),
+        ],
         if (showBreadcrumb) ...[
           Material(
             color: Theme.of(context).colorScheme.surface,

@@ -81,7 +81,7 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
     }
     setState(() => _loading = true);
     try {
-      final db = context.read<SessionProvider>().boot.db;
+      final db = context.read<SessionProvider>().activeVaultDb;
       final bool scoped = widget.searchScope == VaultSearchScope.currentFolder;
       final String normalizedFolder =
           IndexDb.normalizeFolderPrefix(widget.currentFolder) ?? '/';
@@ -187,7 +187,7 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
     final vault = context.read<SessionProvider>().vault!;
     final folder = await pickVaultFolder(
       context,
-      db: context.read<SessionProvider>().boot.db,
+      db: context.read<SessionProvider>().activeVaultDb,
       initial: entries.first.parent,
     );
     if (folder == null) return;
