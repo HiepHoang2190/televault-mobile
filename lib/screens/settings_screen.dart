@@ -38,7 +38,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _tabsExpanded = false;
 
   IconData _tabIcon(String id) => switch (id) {
-        AppTabSettings.tabVault => Icons.folder_outlined,
+        AppTabSettings.tabVault => Icons.home_outlined,
         AppTabSettings.tabShared => Icons.people_outline,
         AppTabSettings.tabTags => Icons.label_outline,
         AppTabSettings.tabTrash => Icons.delete_outline,

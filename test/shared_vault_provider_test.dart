@@ -177,4 +177,27 @@ void main() {
 
     provider.dispose();
   });
+
+  test('hideVault and unhideVault filter vaults and close active vault when hidden', () async {
+    td.responses['getChats'] = [{'chat_ids': [200]}];
+    td.responses['getChat'] = [{'id': 200, 'title': 'Friend Vault', 'type': {'@type': 'chatTypeSupergroup', 'is_channel': true, 'supergroup_id': 20}}];
+    td.responses['getSupergroupFullInfo'] = [{'description': '#televault-v1 storage'}];
+    td.responses['getChatHistory'] = [{'@type': 'messages', 'messages': []}];
+
+    final provider = SharedVaultProvider(manager);
+    await Future.delayed(Duration.zero);
+    await provider.openVault(200);
+    expect(provider.vaults.map((v) => v.chatId), [200]);
+
+    await provider.hideVault(200);
+    expect(provider.vaults, isEmpty);
+    expect(provider.hiddenVaults.map((v) => v.chatId), [200]);
+    expect(provider.activeVaultId, isNull);
+
+    await provider.unhideVault(200);
+    expect(provider.vaults.map((v) => v.chatId), [200]);
+    expect(provider.hiddenVaults, isEmpty);
+
+    provider.dispose();
+  });
 }

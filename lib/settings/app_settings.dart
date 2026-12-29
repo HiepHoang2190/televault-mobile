@@ -68,9 +68,11 @@ final class AppTabSettings {
   }
 
   static String resolveTabLabel(String id, Map<String, String> labels) {
+    if (id == tabShared) {
+      return labels['nav_shared_short'] ?? labels['nav_shared_vaults'] ?? id;
+    }
     final String? key = switch (id) {
       tabVault => 'nav_vault',
-      tabShared => 'nav_shared_vaults',
       tabTags => 'nav_tags',
       tabTrash => 'nav_trash',
       tabSettings => 'nav_settings',

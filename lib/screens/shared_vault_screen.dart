@@ -110,7 +110,7 @@ class SharedVaultScreen extends StatelessWidget {
             retryLabel: s['transfer_retry'] ?? 'Retry',
             onRetry: sv.scanning ? null : () => sv.discover(),
           ),
-        if (sv.vaults.isEmpty)
+        if (sv.vaults.isEmpty && sv.hiddenVaults.isEmpty)
           Expanded(
             child: AppEmptyState(
               icon: Icons.folder_shared_outlined,
@@ -125,65 +125,135 @@ class SharedVaultScreen extends StatelessWidget {
           )
         else
           Expanded(
-            child: ListView.separated(
+            child: ListView(
               padding: EdgeInsets.fromLTRB(
                 pagePad.left,
                 12,
                 pagePad.right,
                 24,
               ),
-              itemCount: sv.vaults.length,
-              separatorBuilder: (_, __) => const SizedBox(height: 10),
-              itemBuilder: (ctx, i) {
-                final v = sv.vaults[i];
-                return Card(
-                  child: ListTile(
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 8,
-                    ),
-                    leading: const AppIconBadge(
-                      icon: Icons.folder_shared_rounded,
-                      size: 40,
-                      iconSize: 20,
-                      radius: AppUiTokens.badgeRadius,
-                    ),
-                    title: Text(
-                      v.title,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.w700,
+              children: [
+                if (sv.vaults.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 16),
+                    child: AppEmptyState(
+                      icon: Icons.folder_shared_outlined,
+                      title: s['shared_vaults_empty'] ?? 'No shared vaults found.',
+                      action: FilledButton.tonalIcon(
+                        onPressed: sv.scanning ? null : () => sv.discover(),
+                        icon: const Icon(Icons.refresh_rounded, size: 18),
+                        label: Text(s['shared_vault_scan'] ?? 'Scan'),
                       ),
                     ),
-                    subtitle: Padding(
-                      padding: const EdgeInsets.only(top: 6),
-                      child: Wrap(
-                        spacing: 6,
-                        runSpacing: 4,
-                        children: [
-                          AppStatusBadge(
-                            label: settings.t(
-                              'shared_vault_id',
-                              {'id': '${v.chatId}'},
+                  )
+                else
+                  for (var i = 0; i < sv.vaults.length; i++) ...[
+                    if (i > 0) const SizedBox(height: 10),
+                    Builder(
+                      builder: (ctx) {
+                        final v = sv.vaults[i];
+                        return Card(
+                          child: ListTile(
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 8,
+                            ),
+                            leading: const AppIconBadge(
+                              icon: Icons.folder_shared_rounded,
+                              size: 40,
+                              iconSize: 20,
+                              radius: AppUiTokens.badgeRadius,
+                            ),
+                            title: Text(
+                              v.title,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.titleSmall?.copyWith(
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            subtitle: Padding(
+                              padding: const EdgeInsets.only(top: 6),
+                              child: Wrap(
+                                spacing: 6,
+                                runSpacing: 4,
+                                children: [
+                                  AppStatusBadge(
+                                    label: settings.t(
+                                      'shared_vault_id',
+                                      {'id': '${v.chatId}'},
+                                    ),
+                                  ),
+                                  AppStatusBadge(
+                                    label: v.canWrite
+                                        ? (s['shared_vault_can_upload'] ?? 'Can upload')
+                                        : (s['shared_vault_read_only'] ?? 'Read-only'),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            trailing: PopupMenuButton<String>(
+                              icon: Icon(
+                                Icons.more_vert_rounded,
+                                color: cs.onSurfaceVariant,
+                              ),
+                              onSelected: (action) {
+                                if (action == 'hide') sv.hideVault(v.chatId);
+                              },
+                              itemBuilder: (_) => [
+                                vaultPopupMenuItem(
+                                  value: 'hide',
+                                  icon: Icons.visibility_off_outlined,
+                                  label: s['shared_vault_hide'] ?? 'Hide vault',
+                                ),
+                              ],
+                            ),
+                            onTap: () => sv.openVault(v.chatId),
+                          ),
+                        );
+                      },
+                    ),
+                  ],
+                if (sv.hiddenVaults.isNotEmpty) ...[
+                  const SizedBox(height: 16),
+                  Card(
+                    child: ExpansionTile(
+                      shape: const Border(),
+                      leading: Icon(
+                        Icons.visibility_off_outlined,
+                        size: 20,
+                        color: cs.onSurfaceVariant,
+                      ),
+                      title: Text(
+                        settings.t(
+                          'shared_vault_hidden_section',
+                          {'count': '${sv.hiddenVaults.length}'},
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      children: [
+                        for (final hv in sv.hiddenVaults)
+                          ListTile(
+                            dense: true,
+                            title: Text(
+                              hv.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            trailing: TextButton(
+                              onPressed: () => sv.unhideVault(hv.chatId),
+                              child: Text(s['shared_vault_unhide'] ?? 'Show'),
                             ),
                           ),
-                          AppStatusBadge(
-                            label: v.canWrite
-                                ? (s['shared_vault_can_upload'] ?? 'Can upload')
-                                : (s['shared_vault_read_only'] ?? 'Read-only'),
-                          ),
-                        ],
-                      ),
+                      ],
                     ),
-                    trailing: Icon(
-                      Icons.chevron_right_rounded,
-                      color: cs.onSurfaceVariant,
-                    ),
-                    onTap: () => sv.openVault(v.chatId),
                   ),
-                );
-              },
+                ],
+              ],
             ),
           ),
       ],

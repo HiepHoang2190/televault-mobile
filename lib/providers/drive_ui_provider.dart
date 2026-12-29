@@ -17,8 +17,10 @@ class DriveUiProvider extends ChangeNotifier {
   bool dragHover = false;
   String searchQuery = '';
   VaultSearchScope searchScope = VaultSearchScope.allVault;
+  bool searchFoldersOnly = true;
   String? returnSearchQuery;
   VaultSearchScope? returnSearchScope;
+  bool? returnSearchFoldersOnly;
 
   bool get isSearching => searchQuery.trim().isNotEmpty;
 
@@ -76,6 +78,7 @@ class DriveUiProvider extends ChangeNotifier {
       searchScope = VaultSearchScope.allVault;
       returnSearchQuery = null;
       returnSearchScope = null;
+      returnSearchFoldersOnly = null;
     }
     notifyListeners();
   }
@@ -87,6 +90,7 @@ class DriveUiProvider extends ChangeNotifier {
     if (clearReturn) {
       returnSearchQuery = null;
       returnSearchScope = null;
+      returnSearchFoldersOnly = null;
     }
     notifyListeners();
   }
@@ -102,6 +106,7 @@ class DriveUiProvider extends ChangeNotifier {
     if (trimmed.isNotEmpty) {
       returnSearchQuery = trimmed;
       returnSearchScope = searchScope;
+      returnSearchFoldersOnly = searchFoldersOnly;
     }
     searchQuery = '';
     selectedMessageIds.clear();
@@ -115,17 +120,35 @@ class DriveUiProvider extends ChangeNotifier {
     if (saved == null || saved.isEmpty) return;
     searchQuery = saved;
     searchScope = returnSearchScope ?? VaultSearchScope.allVault;
+    searchFoldersOnly = returnSearchFoldersOnly ?? true;
     returnSearchQuery = null;
     returnSearchScope = null;
+    returnSearchFoldersOnly = null;
     selectedMessageIds.clear();
     lastSelectedMessageId = null;
     notifyListeners();
   }
 
   void clearReturnSearch() {
-    if (returnSearchQuery == null && returnSearchScope == null) return;
+    if (returnSearchQuery == null &&
+        returnSearchScope == null &&
+        returnSearchFoldersOnly == null) {
+      return;
+    }
     returnSearchQuery = null;
     returnSearchScope = null;
+    returnSearchFoldersOnly = null;
+    notifyListeners();
+  }
+
+  void setSearchFoldersOnly(bool value) {
+    if (searchFoldersOnly == value) return;
+    searchFoldersOnly = value;
+    notifyListeners();
+  }
+
+  void toggleSearchFoldersOnly() {
+    searchFoldersOnly = !searchFoldersOnly;
     notifyListeners();
   }
 

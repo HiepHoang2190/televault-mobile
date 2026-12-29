@@ -159,6 +159,7 @@ class AccountFooter extends StatelessWidget {
             value: 'account:${acc.id}',
             icon: Icons.account_circle_outlined,
             label: acc.name,
+            subtitle: acc.username != null ? '@${acc.username}' : null,
             selected: acc.id == activeId,
           ),
         AppSheetOption<String>(
@@ -172,12 +173,10 @@ class AccountFooter extends StatelessWidget {
 
     if (selected == null || !context.mounted || !session.hasBoot) return;
     if (selected == 'action:add') {
-      final newAcc = manager.addOrUpdateAccount(
-        null,
-        name: settings.t('account_default_name', {'n': '${accounts.length + 1}'}),
-      );
+      final defaultName =
+          settings.t('account_default_name', {'n': '${accounts.length + 1}'});
       onBeforeAccountSwitch?.call();
-      await session.switchAccount(newAcc.id);
+      await session.beginAddAccount(defaultName);
     } else if (selected.startsWith('account:')) {
       final id = selected.substring('account:'.length);
       if (id != activeId) {

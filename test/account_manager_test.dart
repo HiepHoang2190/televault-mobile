@@ -65,4 +65,30 @@ void main() {
     expect(manager2.activeAccountId, 'user_123');
     expect(manager2.accounts.first.name, 'Saved Account');
   });
+
+  test('normalizes, persists, and preserves Telegram username', () {
+    final manager1 = AccountManager(tempDir.path);
+    final acct = manager1.addOrUpdateAccount(
+      'u1',
+      name: 'Alex',
+      username: '  @alexdandan  ',
+    );
+    expect(acct.username, 'alexdandan');
+
+    // Updating name without passing username preserves existing username.
+    final updated = manager1.addOrUpdateAccount('u1', name: 'Alex Dan');
+    expect(updated.username, 'alexdandan');
+
+    final manager2 = AccountManager(tempDir.path);
+    expect(manager2.accounts.single.name, 'Alex Dan');
+    expect(manager2.accounts.single.username, 'alexdandan');
+
+    // clearUsername removes username explicitly.
+    final cleared = manager2.addOrUpdateAccount(
+      'u1',
+      name: 'Alex Dan',
+      clearUsername: true,
+    );
+    expect(cleared.username, isNull);
+  });
 }

@@ -663,6 +663,31 @@ class IndexDb {
     );
   }
 
+  Future<Set<int>> getHiddenSharedVaultIds() async {
+    final rows = await _db.query(
+      'kv',
+      where: 'key = ?',
+      whereArgs: ['hidden_shared_vault_ids'],
+    );
+    if (rows.isEmpty) return <int>{};
+    try {
+      final decoded = jsonDecode(rows.first['value'] as String);
+      if (decoded is! List) return <int>{};
+      return decoded.whereType<num>().map((n) => n.toInt()).toSet();
+    } catch (_) {
+      return <int>{};
+    }
+  }
+
+  Future<void> setHiddenSharedVaultIds(Set<int> ids) async {
+    final sorted = ids.toList()..sort();
+    await _db.insert(
+      'kv',
+      {'key': 'hidden_shared_vault_ids', 'value': jsonEncode(sorted)},
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
   Future<Map<String, int>> allTags() async {
     final folderTags = await folderTagsIndex();
     final counts = <String, int>{};

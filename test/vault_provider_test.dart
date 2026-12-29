@@ -124,4 +124,29 @@ void main() {
       await deleteTestDb(db2Path);
     }
   });
+
+  test('setSyncing updates syncing state and switchVault resets it', () async {
+    final db2Path = nextTestDbPath();
+    final db2 = await IndexDb.open(databaseFactoryFfi, db2Path);
+    try {
+      p.setSyncing(true, scanned: 42, error: 'temp');
+      expect(p.syncing, isTrue);
+      expect(p.scannedCount, 42);
+      expect(p.syncError, 'temp');
+
+      p.setSyncing(false);
+      expect(p.syncing, isFalse);
+      expect(p.scannedCount, 0);
+      expect(p.syncError, isNull);
+
+      p.setSyncing(true, scanned: 7, error: 'err');
+      await p.switchVault(db2, chatId: -400, title: 'Ebook sách');
+      expect(p.syncing, isFalse);
+      expect(p.scannedCount, 0);
+      expect(p.syncError, isNull);
+    } finally {
+      await db2.close();
+      await deleteTestDb(db2Path);
+    }
+  });
 }

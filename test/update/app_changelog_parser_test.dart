@@ -82,4 +82,16 @@ void main() {
     expect(items[2].tag, 'Improve');
     expect(items[2].type, ChangelogItemType.improve);
   });
+
+  test('extracts bold leading title and strips remaining raw ** markers', () {
+    const raw = '- **Tách riêng Tải lên & Tải xuống.** Hỗ trợ **tạm dừng** độc lập.\n- **Chỉ tiêu đề**';
+    final items = AppChangelogParser.parse(raw);
+    expect(items.length, 2);
+    expect(items[0].title, 'Tách riêng Tải lên & Tải xuống.');
+    expect(items[0].content, 'Hỗ trợ tạm dừng độc lập.');
+    expect(items[0].content.contains('**'), isFalse);
+
+    expect(items[1].title, isNull);
+    expect(items[1].content, 'Chỉ tiêu đề');
+  });
 }

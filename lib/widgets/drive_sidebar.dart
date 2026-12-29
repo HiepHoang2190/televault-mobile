@@ -11,7 +11,6 @@ import 'account_footer.dart';
 import 'app_ui_components.dart';
 
 class DriveSidebar extends StatelessWidget {
-  final VoidCallback? onNewPressed;
   final List<SharedVaultInfo> ownedVaults;
   final int? activeOwnedVaultId;
   final ValueChanged<int>? onSelectOwnedVault;
@@ -19,7 +18,6 @@ class DriveSidebar extends StatelessWidget {
 
   const DriveSidebar({
     super.key,
-    this.onNewPressed,
     this.ownedVaults = const [],
     this.activeOwnedVaultId,
     this.onSelectOwnedVault,
@@ -89,22 +87,10 @@ class DriveSidebar extends StatelessWidget {
                     ],
                   ),
                 ),
-                if (onNewPressed != null)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 2, 12, 10),
-                    child: FilledButton.icon(
-                      onPressed: () {
-                        _closeDrawerIfOpen(context);
-                        onNewPressed!();
-                      },
-                      icon: const Icon(Icons.add),
-                      label: Text(s['nav_new']!),
-                    ),
-                  ),
                 const SizedBox(height: 2),
                 _NavTile(
-                  icon: Icons.folder_outlined,
-                  selectedIcon: Icons.folder_rounded,
+                  icon: Icons.home_outlined,
+                  selectedIcon: Icons.home_rounded,
                   label: s['nav_vault']!,
                   selected: ui.section == DriveSection.vault &&
                       !ui.isSearching &&
@@ -239,7 +225,6 @@ class DriveSidebar extends StatelessWidget {
 }
 
 class DriveSidebarDrawer extends StatelessWidget {
-  final VoidCallback? onNewPressed;
   final List<SharedVaultInfo> ownedVaults;
   final int? activeOwnedVaultId;
   final ValueChanged<int>? onSelectOwnedVault;
@@ -247,7 +232,6 @@ class DriveSidebarDrawer extends StatelessWidget {
 
   const DriveSidebarDrawer({
     super.key,
-    this.onNewPressed,
     this.ownedVaults = const [],
     this.activeOwnedVaultId,
     this.onSelectOwnedVault,
@@ -258,7 +242,6 @@ class DriveSidebarDrawer extends StatelessWidget {
   Widget build(BuildContext context) {
     return Drawer(
       child: DriveSidebar(
-        onNewPressed: onNewPressed,
         ownedVaults: ownedVaults,
         activeOwnedVaultId: activeOwnedVaultId,
         onSelectOwnedVault: onSelectOwnedVault,

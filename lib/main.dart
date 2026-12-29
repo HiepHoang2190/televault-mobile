@@ -49,6 +49,7 @@ class _TeleVaultAppState extends State<TeleVaultApp> {
   Widget build(BuildContext context) {
     final settings = context.watch<AppSettingsProvider>();
     return MaterialApp(
+      debugShowCheckedModeBanner: false,
       title: settings.t('app_name'),
       theme: CrawlerTheme.light(preset: settings.themePreset),
       darkTheme: CrawlerTheme.dark(preset: settings.themePreset),
@@ -100,6 +101,12 @@ class _TeleVaultAppState extends State<TeleVaultApp> {
               onPhone: s.submitPhone,
               onCode: s.submitCode,
               onPassword: s.submitPassword,
+              onCancelAddAccount:
+                  s.canCancelAddAccount ? s.cancelAddAccount : null,
+              switchableAccounts: s.savedAccounts,
+              activeAccountId:
+                  s.hasBoot ? s.boot.accountManager.activeAccountId : null,
+              onSwitchAccount: s.switchAccount,
             ),
           SessionPhase.syncing => _StatusCardScaffold(
               icon: Icons.cloud_sync_outlined,

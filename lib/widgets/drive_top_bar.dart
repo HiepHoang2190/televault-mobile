@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
-import '../models/vault_tree.dart';
 import '../providers/app_settings_provider.dart';
 import '../providers/drive_ui_provider.dart';
 import '../providers/session_provider.dart';
@@ -16,17 +15,18 @@ import 'browse_scope_dropdown.dart';
 
 /// Unified Crawler Mobile-style 2-tier borderless top header:
 /// - Row 1: Menu button + contextual pill (`BrowseScopeDropdown` on My Vault,
-///   section pill on other tabs) + compact utility actions (Sync, Transfers
-///   badge, View toggle, contextual actions).
+///   section pill on other tabs) + compact utility actions (Fetch covers, Sync,
+///   View toggle, contextual actions).
 /// - Row 2 (browsing tabs & active search): Borderless full-width search
-///   capsule with inline trailing scope toggle pill (`Toàn kho` ↔ `Thư mục này`).
+///   capsule with inline trailing `Chỉ tên thư mục` toggle pill matching Desktop.
 class DriveTopBar extends StatefulWidget {
   final bool showMenuButton;
   final VoidCallback? onMenuPressed;
   final bool showCompactMenuButton;
   final VoidCallback? onCompactMenuPressed;
-  final VoidCallback? onTransfersPressed;
   final VoidCallback? onRescanPressed;
+  final VoidCallback? onPrefetchCoversPressed;
+  final bool prefetchCoversRunning;
 
   const DriveTopBar({
     super.key,
@@ -34,8 +34,9 @@ class DriveTopBar extends StatefulWidget {
     this.onMenuPressed,
     this.showCompactMenuButton = false,
     this.onCompactMenuPressed,
-    this.onTransfersPressed,
     this.onRescanPressed,
+    this.onPrefetchCoversPressed,
+    this.prefetchCoversRunning = false,
   });
 
   @override
@@ -150,7 +151,7 @@ class _DriveTopBarState extends State<DriveTopBar> {
           s['nav_trash'] ?? 'Trash',
         ),
       DriveSection.vault => (
-          Icons.folder_rounded,
+          Icons.home_rounded,
           s['nav_vault'] ?? 'My Vault',
         ),
       DriveSection.sharedVaults => (
@@ -215,6 +216,12 @@ class _DriveTopBarState extends State<DriveTopBar> {
         !ui.isSearching &&
         widget.onRescanPressed != null;
 
+    final showPrefetchCoversBtn = widget.onPrefetchCoversPressed != null &&
+        ((ui.section == DriveSection.vault && !inTrash && !ui.isSearching) ||
+            (ui.section == DriveSection.sharedVaults &&
+                sv?.activeVaultId != null &&
+                !ui.isSearching));
+
     final showViewToggle = ui.section == DriveSection.vault ||
         (ui.section == DriveSection.sharedVaults && sv?.activeVaultId != null) ||
         ui.isSearching;
@@ -227,10 +234,6 @@ class _DriveTopBarState extends State<DriveTopBar> {
 
     final showClearTransfersBtn =
         ui.section == DriveSection.transfers && queue != null;
-
-    final showTransfersBtn = queue != null &&
-        widget.onTransfersPressed != null &&
-        ui.section != DriveSection.transfers;
 
     final ButtonStyle compactIconStyle = IconButton.styleFrom(
       minimumSize: const Size(36, 36),
@@ -326,6 +329,30 @@ class _DriveTopBarState extends State<DriveTopBar> {
                               settings,
                             ),
                           ),
+                        if (showPrefetchCoversBtn)
+                          IconButton(
+                            key: const ValueKey<String>(
+                                'header-prefetch-covers-btn'),
+                            style: compactIconStyle,
+                            tooltip: s['cover_prefetch_tooltip'] ??
+                                s['cover_prefetch_button'],
+                            onPressed: widget.prefetchCoversRunning
+                                ? null
+                                : widget.onPrefetchCoversPressed,
+                            icon: widget.prefetchCoversRunning
+                                ? SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: cs.primary,
+                                    ),
+                                  )
+                                : const Icon(
+                                    Icons.photo_library_outlined,
+                                    size: 20,
+                                  ),
+                          ),
                         if (showRescanBtn)
                           IconButton(
                             key: const ValueKey<String>('header-rescan-btn'),
@@ -333,97 +360,6 @@ class _DriveTopBarState extends State<DriveTopBar> {
                             tooltip: s['rescan_vault'] ?? 'Rescan Vault',
                             icon: const Icon(Icons.sync_rounded, size: 20),
                             onPressed: widget.onRescanPressed,
-                          ),
-                        if (showTransfersBtn)
-                          StreamBuilder<void>(
-                            stream: queue.changes.stream,
-                            builder: (context, _) {
-                              final activeCount = queue.tasks
-                                  .where((t) =>
-                                      t.status == TransferStatus.queued ||
-                                      t.status == TransferStatus.running)
-                                  .length;
-                              final failedCount = queue.tasks
-                                  .where(
-                                      (t) => t.status == TransferStatus.failed)
-                                  .length;
-                              final isActive = activeCount > 0;
-                              final badgeCount =
-                                  isActive ? activeCount : failedCount;
-                              final hasBadge = badgeCount > 0;
-                              final badgeBg = isActive ? cs.primary : cs.error;
-                              final badgeFg =
-                                  isActive ? cs.onPrimary : cs.onError;
-                              final baseLabel =
-                                  s['transfers_title'] ?? 'Transfers';
-                              final tooltipText = hasBadge
-                                  ? '$baseLabel ($badgeCount)'
-                                  : baseLabel;
-                              return Stack(
-                                clipBehavior: Clip.none,
-                                children: [
-                                  IconButton(
-                                    key: const ValueKey<String>(
-                                        'header-transfers-btn'),
-                                    style: compactIconStyle,
-                                    tooltip: tooltipText,
-                                    onPressed: widget.onTransfersPressed,
-                                    icon: Icon(
-                                      Icons.swap_vert_rounded,
-                                      size: 21,
-                                      color: isActive
-                                          ? cs.primary
-                                          : (failedCount > 0
-                                              ? cs.error
-                                              : null),
-                                    ),
-                                  ),
-                                  if (hasBadge)
-                                    Positioned(
-                                      right: 1,
-                                      top: 1,
-                                      child: ExcludeSemantics(
-                                        child: IgnorePointer(
-                                          child: Container(
-                                            key: const ValueKey<String>(
-                                                'header-transfers-badge'),
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 4,
-                                              vertical: 1,
-                                            ),
-                                            constraints: const BoxConstraints(
-                                              minWidth: 16,
-                                              minHeight: 16,
-                                            ),
-                                            decoration: BoxDecoration(
-                                              color: badgeBg,
-                                              borderRadius:
-                                                  BorderRadius.circular(999),
-                                              border: Border.all(
-                                                color: cs.surface,
-                                                width: 1.5,
-                                              ),
-                                            ),
-                                            alignment: Alignment.center,
-                                            child: Text(
-                                              badgeCount > 99
-                                                  ? '99+'
-                                                  : '$badgeCount',
-                                              textScaler: TextScaler.noScaling,
-                                              style: TextStyle(
-                                                color: badgeFg,
-                                                fontSize: 9.5,
-                                                fontWeight: FontWeight.w700,
-                                                height: 1.0,
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                ],
-                              );
-                            },
                           ),
                         if (showViewToggle)
                           IconButton(
@@ -453,10 +389,14 @@ class _DriveTopBarState extends State<DriveTopBar> {
                 child: LayoutBuilder(
                   builder: (context, bx) {
                     final maxScopeWidth =
-                        (bx.maxWidth * 0.42).clamp(80.0, 164.0);
-                    final showScopePill = vp != null &&
+                        (bx.maxWidth * 0.44).clamp(96.0, 168.0);
+                    final showFoldersOnlyToggle = vp != null &&
                         ui.section == DriveSection.vault &&
-                        vp.scope == BrowseScope.folders;
+                        !inTrash;
+                    final searchHint =
+                        (showFoldersOnlyToggle && ui.searchFoldersOnly)
+                            ? (s['search_folder_hint'] ?? s['search_hint']!)
+                            : s['search_hint']!;
                     return Column(
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -464,19 +404,18 @@ class _DriveTopBarState extends State<DriveTopBar> {
                         AppSearchCapsule(
                           controller: _controller,
                           focusNode: _focusNode,
-                          hintText: s['search_hint']!,
+                          hintText: searchHint,
                           clearTooltip:
                               s['search_clear_tooltip'] ?? s['deselect_tooltip'],
                           onChanged: ui.setSearchQuery,
                           onSubmitted: (q) => _saveSearchTerm(q),
                           onCleared: ui.clearSearch,
-                          trailing: showScopePill
-                              ? _SearchScopePill(
-                                  scope: ui.searchScope,
-                                  inTrash: inTrash,
+                          trailing: showFoldersOnlyToggle
+                              ? _FolderSearchTogglePill(
+                                  foldersOnly: ui.searchFoldersOnly,
                                   maxWidth: maxScopeWidth,
                                   labels: s,
-                                  onTap: ui.toggleSearchScope,
+                                  onTap: ui.toggleSearchFoldersOnly,
                                 )
                               : null,
                         ),
@@ -596,17 +535,15 @@ final class _HeaderSectionPill extends StatelessWidget {
   }
 }
 
-final class _SearchScopePill extends StatelessWidget {
-  const _SearchScopePill({
-    required this.scope,
-    required this.inTrash,
+final class _FolderSearchTogglePill extends StatelessWidget {
+  const _FolderSearchTogglePill({
+    required this.foldersOnly,
     required this.maxWidth,
     required this.labels,
     required this.onTap,
   });
 
-  final VaultSearchScope scope;
-  final bool inTrash;
+  final bool foldersOnly;
   final double maxWidth;
   final Map<String, String> labels;
   final VoidCallback onTap;
@@ -616,26 +553,15 @@ final class _SearchScopePill extends StatelessWidget {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final brightness = theme.brightness;
-    final isScoped = scope == VaultSearchScope.currentFolder;
-
-    final String label = isScoped
-        ? (inTrash
-            ? (labels['search_scope_trash'] ?? 'Trash')
-            : (labels['search_scope_folder'] ?? 'This folder'))
-        : (labels['search_scope_all'] ?? 'All vault');
-
-    final String tooltip = isScoped
-        ? (inTrash
-            ? (labels['search_scope_trash_tooltip'] ?? label)
-            : (labels['search_scope_folder_tooltip'] ?? label))
-        : (labels['search_scope_all_tooltip'] ?? label);
+    final String label =
+        labels['search_folders_only'] ?? 'Folder names only';
 
     return Semantics(
       button: true,
-      selected: isScoped,
-      label: tooltip,
+      selected: foldersOnly,
+      label: label,
       child: Tooltip(
-        message: tooltip,
+        message: label,
         excludeFromSemantics: true,
         child: ConstrainedBox(
           constraints: BoxConstraints(
@@ -643,12 +569,12 @@ final class _SearchScopePill extends StatelessWidget {
             minHeight: 36,
           ),
           child: Material(
-            color: isScoped
+            color: foldersOnly
                 ? AppUiTokens.softPrimaryFill(cs, brightness)
                 : cs.surfaceContainerHighest,
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(18),
-              side: isScoped
+              side: foldersOnly
                   ? BorderSide(
                       color: AppUiTokens.softPrimaryBorder(cs, brightness),
                       width: 1,
@@ -657,7 +583,7 @@ final class _SearchScopePill extends StatelessWidget {
             ),
             clipBehavior: Clip.antiAlias,
             child: InkWell(
-              key: const ValueKey<String>('vault_search_scope_pill'),
+              key: const ValueKey<String>('vault_search_folders_only_pill'),
               onTap: onTap,
               child: ExcludeSemantics(
                 child: Padding(
@@ -669,11 +595,11 @@ final class _SearchScopePill extends StatelessWidget {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Icon(
-                        isScoped
-                            ? Icons.filter_center_focus
-                            : Icons.public_rounded,
+                        foldersOnly
+                            ? Icons.folder_rounded
+                            : Icons.folder_outlined,
                         size: 14,
-                        color: isScoped ? cs.primary : cs.onSurfaceVariant,
+                        color: foldersOnly ? cs.primary : cs.onSurfaceVariant,
                       ),
                       const SizedBox(width: 5),
                       Flexible(
@@ -684,7 +610,7 @@ final class _SearchScopePill extends StatelessWidget {
                           style: theme.textTheme.labelMedium?.copyWith(
                             fontWeight: FontWeight.w600,
                             fontSize: 11.5,
-                            color: isScoped ? cs.primary : cs.onSurface,
+                            color: foldersOnly ? cs.primary : cs.onSurface,
                           ),
                         ),
                       ),

@@ -3,20 +3,36 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
 
+String? _normalizeUsername(String? raw) {
+  if (raw == null) return null;
+  final trimmed = raw.trim().replaceFirst(RegExp(r'^@+'), '');
+  return trimmed.isEmpty ? null : trimmed;
+}
+
 class AccountInfo {
   final String id;
   final String name;
+  final String? username;
 
-  const AccountInfo({required this.id, required this.name});
+  const AccountInfo({
+    required this.id,
+    required this.name,
+    this.username,
+  });
 
   factory AccountInfo.fromJson(Map<String, dynamic> json) {
     return AccountInfo(
       id: json['id'] as String,
       name: json['name'] as String,
+      username: _normalizeUsername(json['username'] as String?),
     );
   }
 
-  Map<String, dynamic> toJson() => {'id': id, 'name': name};
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        if (username != null) 'username': username,
+      };
 }
 
 class AccountManagerState {
@@ -109,9 +125,22 @@ class AccountManager {
 
   List<AccountInfo> get accounts => state.accounts.values.toList();
 
-  AccountInfo addOrUpdateAccount(String? id, {required String name}) {
+  AccountInfo addOrUpdateAccount(
+    String? id, {
+    required String name,
+    String? username,
+    bool clearUsername = false,
+  }) {
     final accountId = id ?? _uuid.v4();
-    final account = AccountInfo(id: accountId, name: name);
+    final existing = state.accounts[accountId];
+    final nextUsername = clearUsername
+        ? null
+        : (username != null ? _normalizeUsername(username) : existing?.username);
+    final account = AccountInfo(
+      id: accountId,
+      name: name,
+      username: nextUsername,
+    );
     state.accounts[accountId] = account;
     state.activeId ??= accountId;
     _save();

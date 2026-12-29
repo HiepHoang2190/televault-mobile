@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
@@ -330,4 +331,95 @@ void main() {
     queue.dispose();
     await manager.dispose();
   });
+
+  test('openOwnedVault returns immediately with needsScan=true without scanning history', () async {
+    final td = ScriptedTd();
+    td.responses['getChats'] = [
+      {'chat_ids': [200]},
+    ];
+    td.responses['getChat'] = [
+      {'id': 200, 'title': 'Ebook sách', 'type': {'@type': 'chatTypeSupergroup', 'is_channel': true, 'supergroup_id': 20}},
+    ];
+    td.responses['getSupergroupFullInfo'] = [
+      {'description': '#televault-v1'},
+    ];
+    td.responses['getSupergroup'] = [
+      {'status': {'@type': 'chatMemberStatusCreator'}},
+    ];
+
+    final manager = SharedVaultManager(
+      td: td,
+      ownChatId: 100,
+      userDataPath: tempDir.path,
+      dbFactory: databaseFactoryFfi,
+    );
+    await manager.discover();
+
+    final queue = TransferQueue(maxConcurrent: 1);
+    final opened = await manager.openOwnedVault(200, queue);
+    expect(opened, isNotNull);
+    expect(opened!.needsScan, isTrue);
+    expect(opened.vault.chatId, 200);
+    expect(td.sent.where((m) => m['@type'] == 'getChatHistory'), isEmpty);
+
+    queue.dispose();
+    await manager.dispose();
+  });
+
+  test('concurrent scanVault calls deduplicate to a single history scan', () async {
+    final td = _DelayedHistoryTd();
+    final manager = SharedVaultManager(
+      td: td,
+      ownChatId: 100,
+      userDataPath: tempDir.path,
+      dbFactory: databaseFactoryFfi,
+    );
+
+    final progress1 = <int>[];
+    final progress2 = <int>[];
+    final f1 = manager.scanVault(200, onProgress: progress1.add);
+    final f2 = manager.scanVault(200, onProgress: progress2.add);
+
+    await td.firstHistoryRequest.future;
+    td.releaseHistory.complete({
+      '@type': 'messages',
+      'messages': [
+        {
+          'id': 10,
+          'content': {
+            '@type': 'messageDocument',
+            'caption': {'text': encodeCaption(VaultEntry(messageId: 10, path: '/book.epub', size: 1, sha256: 'abc', mtime: DateTime.utc(2026)))},
+          },
+        },
+      ],
+    });
+    await Future.wait([f1, f2]);
+
+    expect(td.historyRequests, 2);
+    expect(progress1, [1]);
+    expect(progress2, [1]);
+
+    await manager.dispose();
+  });
+}
+
+class _DelayedHistoryTd extends ScriptedTd {
+  final firstHistoryRequest = Completer<void>();
+  final releaseHistory = Completer<Map<String, dynamic>>();
+  int historyRequests = 0;
+
+  @override
+  Future<Map<String, dynamic>> send(Map<String, dynamic> request) async {
+    final type = request['@type'] as String;
+    if (type == 'getChatHistory') {
+      sent.add(request);
+      historyRequests++;
+      if (historyRequests == 1) {
+        firstHistoryRequest.complete();
+        return releaseHistory.future;
+      }
+      return {'@type': 'messages', 'messages': []};
+    }
+    return super.send(request);
+  }
 }

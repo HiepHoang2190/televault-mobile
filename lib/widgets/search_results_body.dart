@@ -24,6 +24,8 @@ import 'vault_folder_picker.dart';
 class SearchResultsBody extends StatefulWidget {
   final String query;
   final VaultSearchScope searchScope;
+  final bool foldersOnly;
+  final bool inTrash;
   final String currentFolder;
   final void Function(VaultEntry) onOpenFile;
   final void Function(VaultEntry) onPreviewFile;
@@ -34,6 +36,8 @@ class SearchResultsBody extends StatefulWidget {
     super.key,
     required this.query,
     this.searchScope = VaultSearchScope.allVault,
+    this.foldersOnly = false,
+    this.inTrash = false,
     this.currentFolder = '/',
     required this.onOpenFile,
     required this.onPreviewFile,
@@ -62,6 +66,8 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.query != widget.query ||
         oldWidget.searchScope != widget.searchScope ||
+        oldWidget.foldersOnly != widget.foldersOnly ||
+        oldWidget.inTrash != widget.inTrash ||
         (widget.searchScope == VaultSearchScope.currentFolder &&
             oldWidget.currentFolder != widget.currentFolder)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -86,21 +92,40 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
     setState(() => _loading = true);
     try {
       final db = context.read<SessionProvider>().activeVaultDb;
-      final bool scoped = widget.searchScope == VaultSearchScope.currentFolder;
-      final String normalizedFolder =
-          IndexDb.normalizeFolderPrefix(widget.currentFolder) ?? '/';
-      final combined = scoped
-          ? await db.searchEntriesAndFolders(
-              query: trimmed,
-              folderPrefix: normalizedFolder,
-              directChildrenOnly: normalizedFolder == '/',
-              includeTrash: isTrashOrInTrash(normalizedFolder),
-            )
-          : await db.searchEntriesAndFolders(query: trimmed);
+      final List<VaultEntry> nextFiles;
+      final List<FolderSearchMatch> nextFolders;
+      if (widget.inTrash) {
+        final matched = await db.search(
+          query: trimmed,
+          folderPrefix: kTrashFolder,
+          includeTrash: true,
+        );
+        nextFiles = matched.where((e) => !e.isDir).toList();
+        nextFolders = const [];
+      } else if (widget.foldersOnly) {
+        final matchedFolders = await db.searchFolders(query: trimmed);
+        nextFiles = const [];
+        nextFolders = widget.onOpenFolder == null ? const [] : matchedFolders;
+      } else {
+        final bool scoped =
+            widget.searchScope == VaultSearchScope.currentFolder;
+        final String normalizedFolder =
+            IndexDb.normalizeFolderPrefix(widget.currentFolder) ?? '/';
+        final matched = scoped
+            ? await db.search(
+                query: trimmed,
+                folderPrefix: normalizedFolder,
+                directChildrenOnly: normalizedFolder == '/',
+                includeTrash: isTrashOrInTrash(normalizedFolder),
+              )
+            : await db.search(query: trimmed);
+        nextFiles = matched.where((e) => !e.isDir).toList();
+        nextFolders = const [];
+      }
       if (!mounted || gen != _searchGen) return;
       setState(() {
-        _results = combined.files.where((e) => !e.isDir).toList();
-        _folders = widget.onOpenFolder == null ? const [] : combined.folders;
+        _results = nextFiles;
+        _folders = nextFolders;
         _loading = false;
       });
     } catch (e) {

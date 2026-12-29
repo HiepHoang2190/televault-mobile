@@ -18,7 +18,6 @@ import 'app_ui_components.dart';
 void showVaultMenuSheet(
   BuildContext context, {
   required VoidCallback onOpenTransfers,
-  VoidCallback? onNewPressed,
   List<SharedVaultInfo> ownedVaults = const [],
   int? activeOwnedVaultId,
   ValueChanged<int>? onSelectOwnedVault,
@@ -54,7 +53,6 @@ void showVaultMenuSheet(
         session: session,
         onClose: safeClose,
         onOpenTransfers: onOpenTransfers,
-        onNewPressed: onNewPressed,
         ownedVaults: ownedVaults,
         activeOwnedVaultId: activeOwnedVaultId,
         onSelectOwnedVault: onSelectOwnedVault,
@@ -88,7 +86,6 @@ final class _VaultMenuSheet extends StatelessWidget {
     required this.session,
     required this.onClose,
     required this.onOpenTransfers,
-    this.onNewPressed,
     this.ownedVaults = const [],
     this.activeOwnedVaultId,
     this.onSelectOwnedVault,
@@ -100,7 +97,6 @@ final class _VaultMenuSheet extends StatelessWidget {
   final SessionProvider session;
   final VoidCallback onClose;
   final VoidCallback onOpenTransfers;
-  final VoidCallback? onNewPressed;
   final List<SharedVaultInfo> ownedVaults;
   final int? activeOwnedVaultId;
   final ValueChanged<int>? onSelectOwnedVault;
@@ -129,7 +125,6 @@ final class _VaultMenuSheet extends StatelessWidget {
               session: session,
               onClose: onClose,
               onOpenTransfers: onOpenTransfers,
-              onNewPressed: onNewPressed,
               ownedVaults: ownedVaults,
               activeOwnedVaultId: activeOwnedVaultId,
               onSelectOwnedVault: onSelectOwnedVault,
@@ -149,7 +144,6 @@ final class _VaultMenuContent extends StatelessWidget {
     required this.session,
     required this.onClose,
     required this.onOpenTransfers,
-    this.onNewPressed,
     this.ownedVaults = const [],
     this.activeOwnedVaultId,
     this.onSelectOwnedVault,
@@ -161,7 +155,6 @@ final class _VaultMenuContent extends StatelessWidget {
   final SessionProvider session;
   final VoidCallback onClose;
   final VoidCallback onOpenTransfers;
-  final VoidCallback? onNewPressed;
   final List<SharedVaultInfo> ownedVaults;
   final int? activeOwnedVaultId;
   final ValueChanged<int>? onSelectOwnedVault;
@@ -459,19 +452,6 @@ final class _VaultMenuContent extends StatelessWidget {
                 ),
               ),
 
-            if (onNewPressed != null)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
-                child: FilledButton.icon(
-                  onPressed: () {
-                    onClose();
-                    onNewPressed!();
-                  },
-                  icon: const Icon(Icons.add),
-                  label: Text(s['nav_new']!),
-                ),
-              ),
-
             Divider(
               height: 1,
               color: cs.outlineVariant.withValues(alpha: 0.35),
@@ -506,8 +486,8 @@ final class _VaultMenuContent extends StatelessWidget {
                         _MenuAction(
                           id: 'vault',
                           label: s['nav_vault']!,
-                          icon: Icons.folder_outlined,
-                          selectedIcon: Icons.folder_rounded,
+                          icon: Icons.home_outlined,
+                          selectedIcon: Icons.home_rounded,
                           selected: ui.section == DriveSection.vault &&
                               !ui.isSearching &&
                               !isTrashOrInTrash(vp.currentFolder),

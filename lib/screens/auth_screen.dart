@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../providers/app_settings_provider.dart';
+import '../services/account_manager.dart';
 import '../services/telegram/auth_service.dart';
 import '../settings/app_settings.dart';
 import '../widgets/app_ui_components.dart';
@@ -13,6 +14,10 @@ class AuthScreen extends StatefulWidget {
   final Future<void> Function(String) onPassword;
   final String? errorText;
   final String? noticeText;
+  final VoidCallback? onCancelAddAccount;
+  final List<AccountInfo> switchableAccounts;
+  final String? activeAccountId;
+  final ValueChanged<String>? onSwitchAccount;
 
   const AuthScreen({
     super.key,
@@ -22,6 +27,10 @@ class AuthScreen extends StatefulWidget {
     required this.onPassword,
     this.errorText,
     this.noticeText,
+    this.onCancelAddAccount,
+    this.switchableAccounts = const [],
+    this.activeAccountId,
+    this.onSwitchAccount,
   });
 
   @override
@@ -102,6 +111,32 @@ class _AuthScreenState extends State<AuthScreen> {
                   spacing: 8,
                   runSpacing: 6,
                   children: [
+                    if (widget.switchableAccounts.length > 1 &&
+                        widget.onSwitchAccount != null)
+                      AppCapsulePill(
+                        key: const ValueKey<String>('auth-switch-account-pill'),
+                        icon: Icons.switch_account_outlined,
+                        label: s['auth_switch_saved_account'] ?? 'Switch account',
+                        onTap: () async {
+                          final picked = await showAppOptionsSheet<String>(
+                            context,
+                            title: s['account_list_title'] ?? 'Accounts',
+                            options: [
+                              for (final acc in widget.switchableAccounts)
+                                AppSheetOption<String>(
+                                  value: acc.id,
+                                  icon: Icons.account_circle_outlined,
+                                  label: acc.name,
+                                  subtitle: acc.username != null ? '@${acc.username}' : null,
+                                  selected: acc.id == widget.activeAccountId,
+                                ),
+                            ],
+                          );
+                          if (picked != null && picked != widget.activeAccountId) {
+                            widget.onSwitchAccount?.call(picked);
+                          }
+                        },
+                      ),
                     AppCapsulePill(
                       icon: Icons.language_rounded,
                       label: settings.locale == AppLocale.vi ? 'VI' : 'EN',
@@ -232,6 +267,17 @@ class _AuthScreenState extends State<AuthScreen> {
                                   )
                                 : Text(s['auth_continue']!),
                           ),
+                          if (widget.onCancelAddAccount != null) ...[
+                            const SizedBox(height: 8),
+                            TextButton.icon(
+                              key: const ValueKey<String>('auth-cancel-add-account-btn'),
+                              icon: const Icon(Icons.arrow_back_rounded, size: 16),
+                              label: Text(
+                                s['auth_cancel_add_account'] ?? 'Cancel & return',
+                              ),
+                              onPressed: widget.onCancelAddAccount,
+                            ),
+                          ],
                         ],
                       ),
                     ),

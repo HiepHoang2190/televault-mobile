@@ -65,6 +65,7 @@ final class _AppUpdateModalContentState extends State<AppUpdateModalContent>
     with SingleTickerProviderStateMixin {
   bool _confirmSkip = false;
   bool _busy = false;
+  ChangelogItemType? _selectedFilter;
   final ScrollController _changelogScrollController = ScrollController();
   late final AnimationController _pulseController;
   late final Animation<double> _pulseAnimation;
@@ -126,6 +127,17 @@ final class _AppUpdateModalContentState extends State<AppUpdateModalContent>
       rawNotes,
       isVietnamese: widget.isVietnamese,
     );
+    final presentTypes = {
+      for (final item in changelogItems)
+        if (item.type != ChangelogItemType.general) item.type,
+    };
+    final showTypeFilter = !compact && presentTypes.length >= 2;
+    final activeFilter = (showTypeFilter && presentTypes.contains(_selectedFilter))
+        ? _selectedFilter
+        : null;
+    final filteredItems = activeFilter == null
+        ? changelogItems
+        : changelogItems.where((i) => i.type == activeFilter).toList();
     final releaseDate = widget.result.releaseDate;
     final assetSize = _formatAssetSize(widget.result.assetSizeBytes);
 
@@ -327,11 +339,11 @@ final class _AppUpdateModalContentState extends State<AppUpdateModalContent>
                       ),
                     ),
                   ),
-                  if (changelogItems.isNotEmpty) ...[
+                  if (filteredItems.isNotEmpty) ...[
                     const SizedBox(width: 8),
                     Text(
                       _t('update_item_count', '{count} mục')
-                          .replaceAll('{count}', '${changelogItems.length}'),
+                          .replaceAll('{count}', '${filteredItems.length}'),
                       style: TextStyle(
                         fontFamily: 'monospace',
                         fontSize: 11,
@@ -342,6 +354,53 @@ final class _AppUpdateModalContentState extends State<AppUpdateModalContent>
                 ],
               ),
               const SizedBox(height: 6),
+
+              if (showTypeFilter) ...[
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  children: [
+                    ChoiceChip(
+                      label: Text(_t('update_filter_all', 'All'), style: const TextStyle(fontSize: 11)),
+                      selected: activeFilter == null,
+                      visualDensity: VisualDensity.compact,
+                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      onSelected: (_) => setState(() => _selectedFilter = null),
+                    ),
+                    if (presentTypes.contains(ChangelogItemType.newItem))
+                      ChoiceChip(
+                        label: Text(_t('update_filter_new', 'New'), style: const TextStyle(fontSize: 11)),
+                        selected: activeFilter == ChangelogItemType.newItem,
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        onSelected: (selected) => setState(
+                          () => _selectedFilter = selected ? ChangelogItemType.newItem : null,
+                        ),
+                      ),
+                    if (presentTypes.contains(ChangelogItemType.fix))
+                      ChoiceChip(
+                        label: Text(_t('update_filter_fix', 'Fixes'), style: const TextStyle(fontSize: 11)),
+                        selected: activeFilter == ChangelogItemType.fix,
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        onSelected: (selected) => setState(
+                          () => _selectedFilter = selected ? ChangelogItemType.fix : null,
+                        ),
+                      ),
+                    if (presentTypes.contains(ChangelogItemType.improve))
+                      ChoiceChip(
+                        label: Text(_t('update_filter_improve', 'Improvements'), style: const TextStyle(fontSize: 11)),
+                        selected: activeFilter == ChangelogItemType.improve,
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        onSelected: (selected) => setState(
+                          () => _selectedFilter = selected ? ChangelogItemType.improve : null,
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+              ],
 
               // Scrollable changelog region — keeps header & footer pinned
               Flexible(
@@ -358,7 +417,7 @@ final class _AppUpdateModalContentState extends State<AppUpdateModalContent>
                     ),
                   ),
                   clipBehavior: Clip.antiAlias,
-                  child: changelogItems.isEmpty
+                  child: filteredItems.isEmpty
                       ? Center(
                           child: Padding(
                             padding: const EdgeInsets.all(14),
@@ -396,11 +455,11 @@ final class _AppUpdateModalContentState extends State<AppUpdateModalContent>
                               horizontal: 12,
                               vertical: 8,
                             ),
-                            itemCount: changelogItems.length,
+                            itemCount: filteredItems.length,
                             separatorBuilder: (_, __) =>
                                 const SizedBox(height: 6),
                             itemBuilder: (_, index) => _buildChangelogRow(
-                              changelogItems[index],
+                              filteredItems[index],
                               cs,
                               isDark,
                             ),
@@ -420,6 +479,30 @@ final class _AppUpdateModalContentState extends State<AppUpdateModalContent>
         ),
       ),
     );
+  }
+
+  Widget _buildItemText(ChangelogItem item, ColorScheme cs) {
+    final baseStyle = TextStyle(
+      fontSize: 12,
+      height: 1.35,
+      color: cs.onSurface.withValues(alpha: 0.9),
+    );
+    final title = item.title;
+    if (title != null && title.isNotEmpty) {
+      return Text.rich(
+        TextSpan(
+          style: baseStyle,
+          children: [
+            TextSpan(
+              text: '$title ',
+              style: const TextStyle(fontWeight: FontWeight.w700),
+            ),
+            TextSpan(text: item.content),
+          ],
+        ),
+      );
+    }
+    return Text(item.content, style: baseStyle);
   }
 
   Widget _buildChangelogRow(
@@ -445,14 +528,7 @@ final class _AppUpdateModalContentState extends State<AppUpdateModalContent>
               ),
             ),
             Expanded(
-              child: Text(
-                item.content,
-                style: TextStyle(
-                  fontSize: 12,
-                  height: 1.35,
-                  color: cs.onSurface.withValues(alpha: 0.9),
-                ),
-              ),
+              child: _buildItemText(item, cs),
             ),
           ],
         ),
@@ -513,14 +589,7 @@ final class _AppUpdateModalContentState extends State<AppUpdateModalContent>
           Expanded(
             child: Padding(
               padding: const EdgeInsets.only(top: 1),
-              child: Text(
-                item.content,
-                style: TextStyle(
-                  fontSize: 12,
-                  height: 1.35,
-                  color: cs.onSurface.withValues(alpha: 0.9),
-                ),
-              ),
+              child: _buildItemText(item, cs),
             ),
           ),
         ],

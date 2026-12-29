@@ -96,4 +96,23 @@ void main() {
     final sc = computeStoryCovers(all, stories);
     expect(sc['/Naruto/']!.coverMessageId, 2);
   });
+
+  test('collectVaultCoverTargets gathers nested folders deterministically, skips trash/versions, and dedups messageId', () {
+    final all = [
+      _file(1, '/Manga/One Piece/cover.jpg'),
+      _file(2, '/Manga/One Piece/ch1.cbz'),
+      _file(3, '/Books/Dune/poster.png'),
+      _file(4, '/Rác/deleted/cover.jpg'),
+      _file(5, '/.televault-versions/v1/local/deleted/1-x/Books/cover.jpg'),
+      _file(6, '/Comics/Batman/CBZ/001.jpg'),
+      _file(7, '/Comics/Batman/CBZ/vol1.cbz'),
+    ];
+    final targets = collectVaultCoverTargets(all);
+    expect(targets.map((t) => t.folderPath).toList(), [
+      '/Books/Dune/',
+      '/Comics/Batman/',
+      '/Manga/One Piece/',
+    ]);
+    expect(targets.map((t) => t.messageId).toList(), [3, 6, 1]);
+  });
 }

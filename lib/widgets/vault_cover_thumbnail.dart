@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -31,6 +32,7 @@ class VaultCoverThumbnail extends StatefulWidget {
 class _VaultCoverThumbnailState extends State<VaultCoverThumbnail> {
   String? _path;
   int _gen = 0;
+  StreamSubscription<({int chatId, int messageId, String path})>? _cacheSub;
 
   @override
   void initState() {
@@ -49,8 +51,25 @@ class _VaultCoverThumbnailState extends State<VaultCoverThumbnail> {
     }
   }
 
+  void _cancelCacheSub() {
+    _cacheSub?.cancel();
+    _cacheSub = null;
+  }
+
+  void _listenForCache(CoverCacheService svc, int gen) {
+    _cancelCacheSub();
+    _cacheSub = svc.onCoverCached.stream.listen((event) {
+      if (!mounted || gen != _gen) return;
+      if (event.chatId == widget.chatId && event.messageId == widget.messageId) {
+        _cancelCacheSub();
+        setState(() => _path = event.path);
+      }
+    });
+  }
+
   void _resolve() {
     final gen = ++_gen;
+    _cancelCacheSub();
     final existing = widget.initialLocalPath;
     if (existing != null && existing.isNotEmpty && File(existing).existsSync()) {
       _path = existing;
@@ -69,6 +88,7 @@ class _VaultCoverThumbnailState extends State<VaultCoverThumbnail> {
     _path = syncPath;
     if (syncPath != null) return;
 
+    _listenForCache(svc, gen);
     svc
         .getCoverPath(
       chatId: widget.chatId,
@@ -77,6 +97,7 @@ class _VaultCoverThumbnailState extends State<VaultCoverThumbnail> {
     )
         .then((resolved) {
       if (!mounted || gen != _gen || resolved == null) return;
+      _cancelCacheSub();
       setState(() => _path = resolved);
     });
   }
@@ -84,6 +105,7 @@ class _VaultCoverThumbnailState extends State<VaultCoverThumbnail> {
   @override
   void dispose() {
     _gen++;
+    _cancelCacheSub();
     super.dispose();
   }
 

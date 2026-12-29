@@ -441,5 +441,9 @@ void main() {
     expect(await db.getSearchHistory(), isEmpty);
     await db.setSearchHistory(['Wind Breaker', 'One Piece', 'wind breaker']);
     expect(await db.getSearchHistory(), ['Wind Breaker', 'One Piece']);
+
+    expect(await db.getHiddenSharedVaultIds(), isEmpty);
+    await db.setHiddenSharedVaultIds({-100200, -100300});
+    expect(await db.getHiddenSharedVaultIds(), {-100200, -100300});
   });
 }

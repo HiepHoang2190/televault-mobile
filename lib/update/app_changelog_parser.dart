@@ -13,16 +13,18 @@ final class ChangelogItem {
     required this.type,
     required this.tag,
     required this.content,
+    this.title,
   });
 
   final int id;
   final ChangelogItemType type;
   final String tag;
   final String content;
+  final String? title;
 
   @override
   String toString() =>
-      'ChangelogItem(id: $id, type: $type, tag: "$tag", content: "$content")';
+      'ChangelogItem(id: $id, type: $type, tag: "$tag", title: "$title", content: "$content")';
 }
 
 /// Parses raw changelog / release notes into structured, tagged items.
@@ -39,6 +41,8 @@ final class AppChangelogParser {
   static final RegExp _numberedBulletRegex = RegExp(r'^\d+\.\s+');
   static final RegExp _markdownDividerRegex = RegExp(r'^[-*_]{3,}$');
   static final RegExp _markdownHeadingRegex = RegExp(r'^#{1,6}\s+');
+  static final RegExp _boldLeadRegex = RegExp(r'^\*\*([^*]+?)\*\*\s*(.*)$');
+  static final RegExp _boldInlineRegex = RegExp(r'\*\*([^*]+?)\*\*');
 
   static final RegExp _newTagRegex = RegExp(
     r'^(new|mới|feature|tính năng)$',
@@ -127,6 +131,20 @@ final class AppChangelogParser {
         }
       }
 
+      String? title;
+      final Match? boldMatch = _boldLeadRegex.firstMatch(content);
+      if (boldMatch != null) {
+        final rawTitle = boldMatch.group(1)!.trim();
+        final rest = boldMatch.group(2)!.trim();
+        if (rest.isNotEmpty) {
+          title = rawTitle;
+          content = rest;
+        } else {
+          content = rawTitle;
+        }
+      }
+      content = content.replaceAllMapped(_boldInlineRegex, (m) => m.group(1)!).trim();
+
       if (content.isNotEmpty) {
         items.add(
           ChangelogItem(
@@ -134,6 +152,7 @@ final class AppChangelogParser {
             type: type,
             tag: tag,
             content: content,
+            title: title,
           ),
         );
       }

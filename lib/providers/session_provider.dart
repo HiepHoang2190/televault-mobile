@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../app_bootstrap.dart';
+import '../services/account_manager.dart';
 import '../services/index_db.dart';
 import '../services/telegram/auth_service.dart' as tg;
 import '../services/telegram/channel_service.dart';
@@ -40,6 +41,8 @@ class SessionProvider extends ChangeNotifier {
   bool _bootInitialized = false;
   bool _bootBusy = false;
   int _bootGeneration = 0;
+  String? _previousAccountId;
+  String? _pendingAddedAccountId;
   VaultService? vault;
   ChannelService? channel;
   VaultService? _primaryVault;
@@ -75,6 +78,24 @@ class SessionProvider extends ChangeNotifier {
   bool _disposed = false;
 
   bool get hasBoot => _bootInitialized;
+
+  List<AccountInfo> get savedAccounts =>
+      _bootInitialized ? boot.accountManager.accounts : const [];
+
+  AccountInfo? get activeAccount {
+    if (!_bootInitialized) return null;
+    final id = boot.accountManager.activeAccountId;
+    if (id == null) return null;
+    for (final acc in boot.accountManager.accounts) {
+      if (acc.id == id) return acc;
+    }
+    return null;
+  }
+
+  bool get canCancelAddAccount =>
+      _previousAccountId != null &&
+      _bootInitialized &&
+      boot.accountManager.accounts.any((a) => a.id == _previousAccountId);
 
   void _safeNotify() {
     if (!_disposed) notifyListeners();
@@ -348,6 +369,32 @@ class SessionProvider extends ChangeNotifier {
         _changesSub = ch.changes.stream.listen((_) {
           vault?.resolveConflictsNow();
         });
+        _previousAccountId = null;
+        _pendingAddedAccountId = null;
+        final activeAccountIdAtSync = boot.accountManager.activeAccountId;
+        try {
+          final me = await boot.td.send({'@type': 'getMe'});
+          if (gen != _syncGeneration || _disposed) return;
+          final firstName = (me['first_name'] as String? ?? '').trim();
+          final lastName = (me['last_name'] as String? ?? '').trim();
+          final fullName = [firstName, lastName].where((s) => s.isNotEmpty).join(' ');
+          final usernames = me['usernames'] as Map<String, dynamic>?;
+          final editable = (usernames?['editable_username'] as String?) ??
+              (me['username'] as String?);
+          final clearUser = editable == null || editable.trim().isEmpty;
+          if (activeAccountIdAtSync != null && fullName.isNotEmpty) {
+            boot.accountManager.addOrUpdateAccount(
+              activeAccountIdAtSync,
+              name: fullName,
+              username: clearUser ? null : editable,
+              clearUsername: clearUser,
+            );
+          }
+        } catch (_) {
+          if (gen != _syncGeneration || _disposed) return;
+          // Keep existing account metadata when getMe is unavailable.
+        }
+        if (gen != _syncGeneration || _disposed) return;
         authNoticeKey = null;
         phase = SessionPhase.ready;
       } catch (e, st) {
@@ -415,12 +462,47 @@ class SessionProvider extends ChangeNotifier {
   Future<void> submitCode(String v) => _guard(() => boot.auth.submitCode(v));
   Future<void> submitPassword(String v) => _guard(() => boot.auth.submitPassword(v));
 
-  Future<void> switchAccount(String accountId) async {
+  Future<void> beginAddAccount(String defaultName) async {
+    if (_bootBusy || !_bootInitialized) return;
+    _previousAccountId = boot.accountManager.activeAccountId;
+    final newAcc = boot.accountManager.addOrUpdateAccount(null, name: defaultName);
+    _pendingAddedAccountId = newAcc.id;
+    await switchAccount(newAcc.id, preserveAddAccountState: true);
+  }
+
+  Future<void> cancelAddAccount() async {
+    if (_bootBusy || !_bootInitialized || _previousAccountId == null) return;
+    final prev = _previousAccountId!;
+    final pending = _pendingAddedAccountId;
+    _previousAccountId = null;
+    _pendingAddedAccountId = null;
+    await switchAccount(prev);
+    if (pending != null && pending != prev && _bootInitialized) {
+      boot.accountManager.deleteAccount(pending);
+      _safeNotify();
+    }
+  }
+
+  Future<void> switchAccount(
+    String accountId, {
+    bool preserveAddAccountState = false,
+  }) async {
     if (_bootBusy || !_bootInitialized) return;
     if (boot.accountManager.activeAccountId == accountId) return;
 
+    final pendingToDelete = (!preserveAddAccountState &&
+            _pendingAddedAccountId != null &&
+            _pendingAddedAccountId != accountId)
+        ? _pendingAddedAccountId
+        : null;
+
     final ok = boot.accountManager.setActiveAccount(accountId);
     if (!ok) return;
+
+    if (!preserveAddAccountState) {
+      _previousAccountId = null;
+      _pendingAddedAccountId = null;
+    }
 
     _bootBusy = true;
     final gen = ++_bootGeneration;
@@ -434,6 +516,10 @@ class SessionProvider extends ChangeNotifier {
       _safeNotify();
 
       await _startWithStoredOrDevCredentials(gen);
+      if (pendingToDelete != null && _bootInitialized && !_disposed) {
+        boot.accountManager.deleteAccount(pendingToDelete);
+        _safeNotify();
+      }
     } catch (e) {
       if (gen == _bootGeneration && !_disposed) _captureBootError(e);
     } finally {

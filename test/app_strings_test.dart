@@ -85,6 +85,17 @@ void main() {
       'search_scope_folder_tooltip',
       'search_scope_trash',
       'search_scope_trash_tooltip',
+      'search_folders_only',
+      'search_folder_hint',
+      'cover_prefetch_button',
+      'cover_prefetch_tooltip',
+      'cover_prefetch_confirm',
+      'cover_prefetch_cancel',
+      'cover_prefetch_progress',
+      'cover_prefetch_done',
+      'cover_prefetch_empty',
+      'cover_prefetch_cancelled',
+      'cover_prefetch_error',
     ];
     final vi = viStrings();
     final en = enStrings();

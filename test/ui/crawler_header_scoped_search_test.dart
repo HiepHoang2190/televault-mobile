@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -20,7 +19,6 @@ import 'package:televault/services/telegram/auth_service.dart';
 import 'package:televault/services/telegram/channel_service.dart';
 import 'package:televault/services/telegram/td_client.dart';
 import 'package:televault/services/telegram/telegram_api_credentials_store.dart';
-import 'package:televault/services/transfer_service.dart';
 import 'package:televault/services/vault_service.dart';
 import 'package:televault/theme/crawler_theme.dart';
 import 'package:televault/utils/trash.dart';
@@ -340,34 +338,53 @@ void main() {
     final menuBtn = find.byKey(const ValueKey<String>('compact-menu-btn'));
     final scopeDropdown = find.byKey(const ValueKey<String>('browse-scope-dropdown'));
     final searchCapsule = find.byType(AppSearchCapsule);
-    final scopePill = find.byKey(const ValueKey<String>('vault_search_scope_pill'));
+    final foldersOnlyPill =
+        find.byKey(const ValueKey<String>('vault_search_folders_only_pill'));
 
     expect(menuBtn, findsOneWidget);
     expect(scopeDropdown, findsOneWidget);
-    expect(find.byKey(const ValueKey<String>('header-transfers-btn')), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('header-transfers-btn')), findsNothing);
     expect(find.byKey(const ValueKey<String>('header-view-toggle-btn')), findsOneWidget);
     expect(searchCapsule, findsOneWidget);
-    expect(scopePill, findsOneWidget);
+    expect(foldersOnlyPill, findsOneWidget);
+    expect(
+      find.byKey(const ValueKey<String>('vault_search_scope_pill')),
+      findsNothing,
+    );
     expect(
       tester.getCenter(scopeDropdown).dy,
       lessThan(tester.getTopLeft(searchCapsule).dy),
     );
     expect(find.byType(DriveBreadcrumb), findsNothing);
 
-    // Search at root '/' -> allVault shows all 4 non-trash files
+    // Default foldersOnly == true shows folder placeholder and matches folders only
+    final initialField = tester.widget<TextField>(find.byType(TextField));
+    expect(
+      initialField.decoration?.hintText,
+      h.settings.labels['search_folder_hint'],
+    );
+    await tester.enterText(find.byType(TextField), 'Manga');
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    await tester.pumpAndSettle();
+    expect(find.text('Manga'), findsWidgets);
+
     await tester.enterText(find.byType(TextField), 'guide');
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pumpAndSettle();
+    expect(find.text('guide.pdf'), findsNothing);
+
+    // Toggle foldersOnly off -> hint reverts to search_hint and searches files across vault
+    await tester.tap(foldersOnlyPill);
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    await tester.pumpAndSettle();
+    final filesField = tester.widget<TextField>(find.byType(TextField));
+    expect(
+      filesField.decoration?.hintText,
+      h.settings.labels['search_hint'],
+    );
     expect(find.text('guide.pdf'), findsOneWidget);
     expect(find.text('guide_notes.txt'), findsOneWidget);
     expect(find.text('guide_other_series.cbz'), findsOneWidget);
-
-    // Toggle inline search scope pill -> root direct children only ('guide.pdf')
-    await tester.tap(scopePill);
-    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
-    await tester.pumpAndSettle();
-    expect(find.text('guide.pdf'), findsOneWidget);
-    expect(find.text('guide_notes.txt'), findsNothing);
 
     // Clear search and navigate into /Manga/ subfolder
     await tester.tap(find.byIcon(Icons.close_rounded));
@@ -377,26 +394,13 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(DriveBreadcrumb), findsOneWidget);
 
-    // Scoped search inside /Manga/ matches only /Manga/** (excludes /Manga2/ and /Docs/)
-    await tester.enterText(find.byType(TextField), 'guide');
-    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
-    await tester.pumpAndSettle();
-    expect(
-      find.text('guide_ch1_very_long_filename_for_two_line_grid_wrap.cbz'),
-      findsOneWidget,
-    );
-    expect(find.text('guide_other_series.cbz'), findsNothing);
-    expect(find.text('guide.pdf'), findsNothing);
-
-    // Clear search & switch BrowseScopeDropdown to All files -> breadcrumb & search scope pill hide (I4)
-    await tester.tap(find.byIcon(Icons.close_rounded));
-    await tester.pumpAndSettle();
+    // Switch BrowseScopeDropdown to All files -> breadcrumb hides while Desktop folder toggle remains available
     await tester.tap(scopeDropdown);
     await tester.pumpAndSettle();
     await tester.tap(find.text(h.settings.labels['scope_files']!));
     await tester.pumpAndSettle();
     expect(find.byType(DriveBreadcrumb), findsNothing);
-    expect(scopePill, findsNothing);
+    expect(foldersOnlyPill, findsOneWidget);
 
     // Switch back to Folders scope
     await tester.tap(scopeDropdown);
@@ -404,26 +408,26 @@ void main() {
     await tester.tap(find.text(h.settings.labels['scope_folders']!));
     await tester.pumpAndSettle();
 
-    // Switch to Trash -> DriveBreadcrumb shown, scoped search returns trash entry
+    // Switch to Trash -> toggle pill hidden, search returns trash entry
     await tester.tap(find.byKey(const ValueKey<String>('nav-dest-trash')));
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 30)));
     await tester.pumpAndSettle();
     expect(find.byType(DriveBreadcrumb), findsOneWidget);
+    expect(foldersOnlyPill, findsNothing);
     await tester.enterText(find.byType(TextField), 'guide');
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pumpAndSettle();
     expect(find.text('guide_deleted.txt'), findsOneWidget);
 
-    // Switch to Tags while Trash was active & scope was currentFolder (C1 regression):
-    // search scope must reset to allVault, scope pill stays hidden, Trash label never leaks.
+    // Switch to Tags -> toggle pill stays hidden, Trash entry never leaks
     await tester.tap(find.byKey(const ValueKey<String>('nav-dest-tags')));
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 30)));
     await tester.pumpAndSettle();
-    expect(scopePill, findsNothing);
+    expect(foldersOnlyPill, findsNothing);
     await tester.enterText(find.byType(TextField), 'guide');
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pumpAndSettle();
-    expect(scopePill, findsNothing);
+    expect(foldersOnlyPill, findsNothing);
     expect(find.text('guide.pdf'), findsOneWidget);
     expect(find.text('guide_deleted.txt'), findsNothing);
 
@@ -473,6 +477,10 @@ void main() {
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pumpAndSettle();
 
+    await tester.tap(
+      find.byKey(const ValueKey<String>('vault_search_folders_only_pill')),
+    );
+    await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), 'guide');
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pumpAndSettle();
@@ -481,110 +489,6 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byType(VaultFileGridTile), findsWidgets);
-    expect(tester.takeException(), isNull);
-  });
-
-  testWidgets('DriveTopBar Transfers badge uses primary for active, error for failed, and clamps 99+ without overflow',
-      (tester) async {
-    tester.view.physicalSize = const Size(320, 640);
-    tester.view.devicePixelRatio = 1.0;
-    addTearDown(tester.view.reset);
-
-    final h = await tester.runAsync(_createHarness);
-    if (h == null) fail('harness failed');
-    addTearDown(() async {
-      h.session.dispose();
-      await h.td.close();
-      await h.db.close();
-      await deleteTestDb(h.dbPath);
-      if (h.tempDir.existsSync()) h.tempDir.deleteSync(recursive: true);
-    });
-
-    final theme = CrawlerTheme.light();
-    final ui = DriveUiProvider();
-    final vp = VaultProvider(h.db);
-
-    await tester.pumpWidget(
-      MultiProvider(
-        providers: [
-          ChangeNotifierProvider.value(value: h.settings),
-          ChangeNotifierProvider<SessionProvider>.value(value: h.session),
-          ChangeNotifierProvider.value(value: ui),
-          ChangeNotifierProvider.value(value: vp),
-        ],
-        child: MaterialApp(
-          theme: theme,
-          builder: (context, child) => MediaQuery(
-            data: MediaQuery.of(context).copyWith(
-              textScaler: const TextScaler.linear(1.2),
-            ),
-            child: child!,
-          ),
-          home: Scaffold(
-            body: DriveTopBar(
-              showCompactMenuButton: true,
-              onCompactMenuPressed: () {},
-              onTransfersPressed: () {},
-              onRescanPressed: () {},
-            ),
-          ),
-        ),
-      ),
-    );
-    await tester.pump();
-    expect(find.byKey(const ValueKey<String>('header-transfers-badge')), findsNothing);
-
-    // Enqueue 105 queued tasks -> active badge uses primary and caps text at 99+
-    final completers = <Completer<void>>[];
-    for (var i = 0; i < 105; i++) {
-      final c = Completer<void>();
-      completers.add(c);
-      unawaited(
-        h.session.queue.add(
-          TransferTask(
-            id: 'active_$i',
-            kind: TransferKind.upload,
-            label: 'file_$i.bin',
-            totalBytes: 100,
-            run: (_) => c.future,
-          ),
-        ),
-      );
-    }
-    await tester.pump();
-    await tester.pump();
-
-    final activeBadge = tester.widget<Container>(
-      find.byKey(const ValueKey<String>('header-transfers-badge')),
-    );
-    final activeDeco = activeBadge.decoration as BoxDecoration;
-    expect(activeDeco.color, theme.colorScheme.primary);
-    expect(find.text('99+'), findsOneWidget);
-    expect(tester.takeException(), isNull);
-
-    // Reset active tasks and add 1 failed task -> badge uses error color
-    h.session.queue.reset();
-    for (final c in completers) {
-      if (!c.isCompleted) c.complete();
-    }
-    h.session.queue.restorePaused(
-      TransferTask(
-        id: 'failed_1',
-        kind: TransferKind.download,
-        label: 'broken.bin',
-        totalBytes: 100,
-        run: (_) async {},
-      )..status = TransferStatus.failed,
-    );
-    await tester.pump();
-    await tester.pump();
-
-    final failedBadge = tester.widget<Container>(
-      find.byKey(const ValueKey<String>('header-transfers-badge')),
-    );
-    final failedDeco = failedBadge.decoration as BoxDecoration;
-    expect(failedDeco.color, theme.colorScheme.error);
-    expect(find.text('1'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -684,10 +588,12 @@ void main() {
     expect(find.byType(DriveSidebar), findsOneWidget);
     expect(find.byIcon(Icons.menu_rounded), findsNothing);
 
-    // Open Transfers on compact phone -> hides AppSearchCapsule & shows single clear button in Row 1
+    // Open Transfers on compact phone via Menu -> hides AppSearchCapsule & shows single clear button in Row 1
     tester.view.physicalSize = const Size(390, 800);
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey<String>('header-transfers-btn')));
+    await tester.tap(find.byKey(const ValueKey<String>('compact-menu-btn')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(h.settings.labels['transfers_title']!).last);
     await tester.pumpAndSettle();
     expect(find.byType(AppSearchCapsule), findsNothing);
     expect(

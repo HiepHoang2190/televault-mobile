@@ -76,4 +76,26 @@ void main() {
     ui.setSection(DriveSection.settings);
     expect(ui.returnSearchQuery, isNull);
   });
+
+  test('searchFoldersOnly defaults to true, toggles cleanly, and persists across openFolderFromSearch', () {
+    final ui = DriveUiProvider();
+    expect(ui.searchFoldersOnly, isTrue);
+
+    ui.toggleSearchFoldersOnly();
+    expect(ui.searchFoldersOnly, isFalse);
+
+    ui.setSearchQuery('Naruto');
+    ui.openFolderFromSearch();
+    expect(ui.returnSearchFoldersOnly, isFalse);
+
+    ui.setSearchFoldersOnly(true);
+    ui.restoreSavedSearch();
+    expect(ui.searchFoldersOnly, isFalse);
+    expect(ui.returnSearchFoldersOnly, isNull);
+
+    ui.setSearchQuery('One Piece');
+    ui.openFolderFromSearch();
+    ui.setSection(DriveSection.tags);
+    expect(ui.returnSearchFoldersOnly, isNull);
+  });
 }

@@ -330,6 +330,60 @@ Map<String, FolderCoverMeta> computeSubfolderCovers(
   return result;
 }
 
+  /// Collects unique folder cover targets across all non-trash, non-archived entries.
+  ///
+  /// Deterministic sorted order by `folderPath`, deduplicated by `messageId`.
+class CoverPrefetchTarget {
+  final String folderPath;
+  final String folderName;
+  final int messageId;
+  final String? localPath;
+
+  const CoverPrefetchTarget({
+    required this.folderPath,
+    required this.folderName,
+    required this.messageId,
+    this.localPath,
+  });
+}
+
+List<CoverPrefetchTarget> collectVaultCoverTargets(List<VaultEntry> all) {
+  final byFolder = <String, List<VaultEntry>>{};
+  for (final e in all) {
+    if (e.isDir || isInTrash(e.path) || isArchivedVersionPath(e.path)) continue;
+    var parent = e.parent;
+    while (parent.isNotEmpty && parent != '/') {
+      byFolder.putIfAbsent(parent, () => []).add(e);
+      final trimmed = parent.endsWith('/') ? parent.substring(0, parent.length - 1) : parent;
+      final slash = trimmed.lastIndexOf('/');
+      if (slash <= 0) break;
+      parent = trimmed.substring(0, slash + 1);
+    }
+  }
+
+  final sortedFolders = byFolder.keys.toList()..sort();
+  final seenMessageIds = <int>{};
+  final targets = <CoverPrefetchTarget>[];
+  for (final folderPath in sortedFolders) {
+    final folderName = folderPath.split('/').where((s) => s.isNotEmpty).lastOrNull ?? folderPath;
+    final meta = pickFolderCoverAndFormats(
+      byFolder[folderPath]!,
+      folderPath,
+      folderName: folderName,
+    );
+    final msgId = meta?.coverMessageId;
+    if (msgId != null && seenMessageIds.add(msgId)) {
+      targets.add(CoverPrefetchTarget(
+        folderPath: folderPath,
+        folderName: folderName,
+        messageId: msgId,
+        localPath: meta!.coverLocalPath,
+      ));
+    }
+  }
+  return targets;
+}
+
 Map<String, FolderCoverMeta> computeStoryCovers(
   List<VaultEntry> all,
   List<StoryFolder> stories,

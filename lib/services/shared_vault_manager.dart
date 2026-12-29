@@ -46,6 +46,8 @@ class SharedVaultManager {
 
   List<SharedVaultInfo> _vaults = [];
   final _instances = <int, _SharedVaultInstance>{};
+  final _inFlightScans = <int, Future<void>>{};
+  final _scanProgressListeners = <int, List<void Function(int)>>{};
 
   SharedVaultManager({
     required TdSender td,
@@ -180,19 +182,56 @@ class SharedVaultManager {
     bool forceFull = false,
     bool Function()? isCancelled,
   }) async {
-    final inst = await _ensureInstance(chatId);
-    if (inst.scanned && !forceFull) return;
-    inst.channel.listenUpdates(chatId);
-    await inst.channel.scanHistory(
-      chatId,
-      onProgress: onProgress,
-      forceFull: forceFull,
-      isCancelled: isCancelled,
-    );
-    inst.scanned = true;
-    inst.changesSub?.cancel();
-    inst.changesSub = inst.channel.changes.stream.listen((_) => _notifyChanges());
-    _notifyChanges();
+    if (!forceFull && _inFlightScans.containsKey(chatId)) {
+      if (onProgress != null) {
+        (_scanProgressListeners[chatId] ??= []).add(onProgress);
+      }
+      try {
+        await _inFlightScans[chatId];
+      } finally {
+        _scanProgressListeners[chatId]?.remove(onProgress);
+      }
+      return;
+    }
+
+    Future<void> run() async {
+      final inst = await _ensureInstance(chatId);
+      if (inst.scanned && !forceFull) return;
+      inst.channel.listenUpdates(chatId);
+      await inst.channel.scanHistory(
+        chatId,
+        onProgress: (scanned) {
+          onProgress?.call(scanned);
+          final listeners = _scanProgressListeners[chatId];
+          if (listeners != null && listeners.isNotEmpty) {
+            for (final cb in List<void Function(int)>.of(listeners)) {
+              cb(scanned);
+            }
+          }
+        },
+        forceFull: forceFull,
+        isCancelled: isCancelled,
+      );
+      if (isCancelled?.call() != true) {
+        inst.scanned = true;
+      }
+      inst.changesSub?.cancel();
+      inst.changesSub = inst.channel.changes.stream.listen((_) => _notifyChanges());
+      _notifyChanges();
+    }
+
+    final future = run();
+    if (!forceFull) {
+      _inFlightScans[chatId] = future;
+    }
+    try {
+      await future;
+    } finally {
+      if (!forceFull && identical(_inFlightScans[chatId], future)) {
+        _inFlightScans.remove(chatId);
+        _scanProgressListeners.remove(chatId);
+      }
+    }
   }
 
   /// Force full Telegram history rescan into the shared vault index.
@@ -296,20 +335,45 @@ class SharedVaultManager {
     return info;
   }
 
-  /// Ensures an extra owned personal vault is scanned and returns its full-privilege services.
-  Future<({IndexDb db, ChannelService channel, VaultService vault})?> ensureOwnedVault(
+  /// Opens an extra owned personal vault immediately without blocking on history scan.
+  Future<({IndexDb db, ChannelService channel, VaultService vault, bool needsScan})?>
+      openOwnedVault(
     int chatId,
     TransferQueue queue, {
     bool legacyTdApi = true,
   }) async {
     final info = _vaults.where((v) => v.chatId == chatId).firstOrNull;
     if (info == null || !info.isOwner) return null;
-    await scanVault(chatId);
-    final inst = _instances[chatId];
-    if (inst == null) return null;
+    final inst = await _ensureInstance(chatId);
+    inst.channel.listenUpdates(chatId);
+    inst.changesSub?.cancel();
+    inst.changesSub = inst.channel.changes.stream.listen((_) => _notifyChanges());
     final service = vaultServiceFor(chatId, queue, legacyTdApi: legacyTdApi);
     if (service == null) return null;
-    return (db: inst.db, channel: inst.channel, vault: service);
+    return (
+      db: inst.db,
+      channel: inst.channel,
+      vault: service,
+      needsScan: !inst.scanned,
+    );
+  }
+
+  /// Ensures an extra owned personal vault is scanned and returns its full-privilege services.
+  Future<({IndexDb db, ChannelService channel, VaultService vault})?> ensureOwnedVault(
+    int chatId,
+    TransferQueue queue, {
+    bool legacyTdApi = true,
+  }) async {
+    final opened = await openOwnedVault(
+      chatId,
+      queue,
+      legacyTdApi: legacyTdApi,
+    );
+    if (opened == null) return null;
+    if (opened.needsScan) {
+      await scanVault(chatId);
+    }
+    return (db: opened.db, channel: opened.channel, vault: opened.vault);
   }
 
   /// Ensures a writable shared vault is scanned and returns its upload-capable [VaultService].
@@ -350,6 +414,8 @@ class SharedVaultManager {
 
   /// Dispose all instances and clean up.
   Future<void> dispose() async {
+    _inFlightScans.clear();
+    _scanProgressListeners.clear();
     for (final inst in _instances.values) {
       await inst.dispose();
     }

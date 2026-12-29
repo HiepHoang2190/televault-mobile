@@ -14,8 +14,18 @@ class VaultProvider extends ChangeNotifier {
   FolderListing listing = const FolderListing([], []);
   List<StoryFolder> _stories = const [];
   final expandedFolders = <String>{};
+  bool syncing = false;
+  int scannedCount = 0;
+  String? syncError;
 
   VaultProvider(this._db, {this.activeChatId, this.activeVaultTitle = 'My Vault'});
+
+  void setSyncing(bool value, {int scanned = 0, String? error}) {
+    syncing = value;
+    scannedCount = value ? scanned : 0;
+    syncError = error;
+    _safeNotify();
+  }
 
   Future<void> switchVault(
     IndexDb newDb, {
@@ -32,6 +42,9 @@ class VaultProvider extends ChangeNotifier {
     _all = [];
     _stories = const [];
     listing = const FolderListing([], []);
+    syncing = false;
+    scannedCount = 0;
+    syncError = null;
     await refresh();
   }
 

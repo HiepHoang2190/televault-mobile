@@ -3,13 +3,18 @@ import 'package:flutter/foundation.dart';
 
 import '../models/vault_entry.dart';
 import '../models/vault_tree.dart';
+import '../services/index_db.dart';
 import '../services/shared_vault_manager.dart';
 import '../services/telegram/channel_service.dart';
 
 class SharedVaultProvider extends ChangeNotifier {
   final SharedVaultManager manager;
+  final IndexDb? accountDb;
 
   int? _activeVaultId;
+  Set<int> _hiddenIds = <int>{};
+  Future<void>? _hiddenIdsLoad;
+  int _hiddenMutationGen = 0;
   String _currentFolder = '/';
   List<String> _folders = [];
   List<VaultEntry> _files = [];
@@ -25,15 +30,34 @@ class SharedVaultProvider extends ChangeNotifier {
 
   StreamSubscription<void>? _changesSub;
 
-  SharedVaultProvider(this.manager) {
+  SharedVaultProvider(this.manager, {this.accountDb}) {
     _changesSub = manager.changes.stream.listen((_) {
       if (!_loading && _activeVaultId != null) {
         unawaited(_refreshListingFromDb());
       }
     });
+    if (accountDb != null) {
+      _hiddenIdsLoad = _loadHiddenIds(accountDb!);
+    }
     // Auto-discover on init if not already discovered
     if (manager.discoveredVaults.isEmpty) {
       discover();
+    }
+  }
+
+  Future<void> _loadHiddenIds(IndexDb db) async {
+    final genAtStart = _hiddenMutationGen;
+    try {
+      final ids = await db.getHiddenSharedVaultIds();
+      if (_disposed || genAtStart != _hiddenMutationGen) return;
+      _hiddenIds = ids;
+      if (_activeVaultId != null && _hiddenIds.contains(_activeVaultId)) {
+        closeVault();
+      } else {
+        notifyListeners();
+      }
+    } catch (_) {
+      // Ignore read errors; keep in-memory set intact.
     }
   }
 
@@ -44,8 +68,32 @@ class SharedVaultProvider extends ChangeNotifier {
     super.dispose();
   }
 
-  List<SharedVaultInfo> get vaults => manager.sharedOnlyVaults;
+  List<SharedVaultInfo> get vaults =>
+      manager.sharedOnlyVaults.where((v) => !_hiddenIds.contains(v.chatId)).toList();
+  List<SharedVaultInfo> get hiddenVaults =>
+      manager.sharedOnlyVaults.where((v) => _hiddenIds.contains(v.chatId)).toList();
   List<SharedVaultInfo> get ownedExtraVaults => manager.ownedExtraVaults;
+
+  Future<void> hideVault(int chatId) async {
+    if (_hiddenIdsLoad != null) await _hiddenIdsLoad;
+    _hiddenMutationGen++;
+    _hiddenIds = {..._hiddenIds, chatId};
+    if (_activeVaultId == chatId) {
+      closeVault();
+    } else if (!_disposed) {
+      notifyListeners();
+    }
+    await accountDb?.setHiddenSharedVaultIds(_hiddenIds);
+  }
+
+  Future<void> unhideVault(int chatId) async {
+    if (_hiddenIdsLoad != null) await _hiddenIdsLoad;
+    if (!_hiddenIds.contains(chatId)) return;
+    _hiddenMutationGen++;
+    _hiddenIds = {..._hiddenIds}..remove(chatId);
+    if (!_disposed) notifyListeners();
+    await accountDb?.setHiddenSharedVaultIds(_hiddenIds);
+  }
   int? get activeVaultId => _activeVaultId;
   SharedVaultInfo? get activeVault {
     if (_activeVaultId == null) return null;

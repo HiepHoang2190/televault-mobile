@@ -9,6 +9,30 @@ import 'telegram/td_client.dart';
 
 const List<String> _kKnownCoverExts = ['.jpg', '.png', '.webp', '.jpeg'];
 
+class CoverPrefetchProgress {
+  final bool running;
+  final int? chatId;
+  final int total;
+  final int processed;
+  final int downloaded;
+  final int cached;
+  final int failed;
+  final String currentTitle;
+  final bool cancelled;
+
+  const CoverPrefetchProgress({
+    required this.running,
+    this.chatId,
+    required this.total,
+    required this.processed,
+    required this.downloaded,
+    required this.cached,
+    required this.failed,
+    this.currentTitle = '',
+    this.cancelled = false,
+  });
+}
+
 /// Silent, bounded, on-demand cover thumbnail cache backed by TDLib `downloadFile`.
 ///
 /// Downloads thumbnails directly (preferring `document.thumbnail` over the full
@@ -25,7 +49,16 @@ class CoverCacheService {
   final _inFlight = <String, Future<String?>>{};
   final _memCache = <String, String>{};
   final _failedUntil = <String, DateTime>{};
+  final StreamController<CoverPrefetchProgress> prefetchProgress =
+      StreamController<CoverPrefetchProgress>.broadcast();
+  final StreamController<({int chatId, int messageId, String path})> onCoverCached =
+      StreamController<({int chatId, int messageId, String path})>.broadcast();
+  CoverPrefetchProgress? _currentPrefetch;
+  bool _prefetchCancelled = false;
   bool _disposed = false;
+
+  CoverPrefetchProgress? get currentPrefetch => _currentPrefetch;
+  bool get isPrefetching => _currentPrefetch?.running == true;
 
   CoverCacheService({
     required TdSender td,
@@ -137,6 +170,9 @@ class CoverCacheService {
       if (path != null) {
         _memCache[key] = path;
         _failedUntil.remove(key);
+        if (!onCoverCached.isClosed) {
+          onCoverCached.add((chatId: chatId, messageId: messageId, path: path));
+        }
         return path;
       }
       _failedUntil[key] = DateTime.now().add(_failureCooldown);
@@ -248,13 +284,151 @@ class CoverCacheService {
     }
   }
 
+  void cancelPrefetch() {
+    _prefetchCancelled = true;
+  }
+
+  Future<CoverPrefetchProgress> prefetchCovers({
+    required int chatId,
+    required List<CoverPrefetchTarget> targets,
+    int concurrency = 4,
+  }) async {
+    if (_disposed) {
+      return CoverPrefetchProgress(
+        running: false,
+        chatId: chatId,
+        total: 0,
+        processed: 0,
+        downloaded: 0,
+        cached: 0,
+        failed: 0,
+      );
+    }
+    if (isPrefetching) {
+      return _currentPrefetch!;
+    }
+
+    final total = targets.length;
+    if (total == 0) {
+      final summary = CoverPrefetchProgress(
+        running: false,
+        chatId: chatId,
+        total: 0,
+        processed: 0,
+        downloaded: 0,
+        cached: 0,
+        failed: 0,
+      );
+      _currentPrefetch = null;
+      if (!prefetchProgress.isClosed) prefetchProgress.add(summary);
+      return summary;
+    }
+
+    _prefetchCancelled = false;
+    var processed = 0;
+    var downloaded = 0;
+    var cached = 0;
+    var failed = 0;
+    var currentTitle = '';
+    var lastEmitAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+    void emit(bool running, {bool force = false, bool cancelled = false}) {
+      final now = DateTime.now();
+      if (!force && now.difference(lastEmitAt).inMilliseconds < 100) return;
+      lastEmitAt = now;
+      final snap = CoverPrefetchProgress(
+        running: running,
+        chatId: chatId,
+        total: total,
+        processed: processed,
+        downloaded: downloaded,
+        cached: cached,
+        failed: failed,
+        currentTitle: currentTitle,
+        cancelled: cancelled,
+      );
+      _currentPrefetch = running ? snap : null;
+      if (!prefetchProgress.isClosed) prefetchProgress.add(snap);
+    }
+
+    emit(true, force: true);
+
+    final limit = concurrency.clamp(1, 8).clamp(1, total);
+    var cursor = 0;
+
+    Future<void> worker() async {
+      while (true) {
+        if (_disposed || _prefetchCancelled) return;
+        final idx = cursor;
+        if (idx >= total) return;
+        cursor = idx + 1;
+
+        final item = targets[idx];
+        currentTitle = item.folderName;
+
+        final cachedPath = getCachedPathSync(
+          chatId,
+          item.messageId,
+          existingLocalPath: item.localPath,
+        );
+        if (cachedPath != null) {
+          cached++;
+          processed++;
+          emit(true);
+          continue;
+        }
+
+        if (_disposed || _prefetchCancelled) return;
+
+        try {
+          final resolved = await getCoverPath(
+            chatId: chatId,
+            messageId: item.messageId,
+            existingLocalPath: item.localPath,
+          );
+          if (resolved != null) {
+            downloaded++;
+          } else {
+            failed++;
+          }
+        } catch (_) {
+          failed++;
+        } finally {
+          processed++;
+          emit(true);
+        }
+      }
+    }
+
+    await Future.wait([for (var i = 0; i < limit; i++) worker()]);
+
+    final cancelled = _prefetchCancelled || _disposed;
+    final summary = CoverPrefetchProgress(
+      running: false,
+      chatId: chatId,
+      total: total,
+      processed: processed,
+      downloaded: downloaded,
+      cached: cached,
+      failed: failed,
+      currentTitle: currentTitle,
+      cancelled: cancelled,
+    );
+    _currentPrefetch = null;
+    if (!prefetchProgress.isClosed) prefetchProgress.add(summary);
+    return summary;
+  }
+
   void dispose() {
     _disposed = true;
+    _prefetchCancelled = true;
     while (_waiters.isNotEmpty) {
       _waiters.removeFirst().complete();
     }
     _inFlight.clear();
     _memCache.clear();
     _failedUntil.clear();
+    unawaited(prefetchProgress.close());
+    unawaited(onCoverCached.close());
   }
 }

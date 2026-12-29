@@ -29,12 +29,14 @@ import '../services/telegram/channel_service.dart';
 import '../services/transfer_service.dart';
 import '../services/vault_service.dart';
 import '../settings/app_settings.dart';
+import '../utils/cover_picker.dart';
 import '../utils/entry_name.dart';
 import '../utils/search_history.dart';
 import '../utils/trash.dart';
 import '../widgets/app_ui_components.dart';
 import '../widgets/app_update_banner.dart';
 import '../widgets/app_update_modal.dart';
+import '../widgets/cover_prefetch_progress_bar.dart';
 import '../widgets/drive_sidebar.dart';
 import '../widgets/drive_top_bar.dart';
 import '../widgets/drop_upload_overlay.dart';
@@ -89,7 +91,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       userDataPath: session.boot.auth.databaseDirectory,
       dbFactory: session.boot.dbFactory,
     );
-    _sharedVaultProvider = SharedVaultProvider(_sharedVaultManager);
+    _sharedVaultProvider = SharedVaultProvider(
+      _sharedVaultManager,
+      accountDb: session.accountDb,
+    );
     _coverCacheService = CoverCacheService(
       td: session.boot.td,
       cacheRootPath: p.join(session.boot.auth.databaseDirectory, 'covers'),
@@ -194,9 +199,16 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   }
 
   Future<void> _switchOwnedVault(int chatId) async {
-    final gen = ++_switchGeneration;
     final session = context.read<SessionProvider>();
     final settings = context.read<AppSettingsProvider>();
+    if (chatId == session.activeVaultChatId &&
+        (chatId == session.primaryVaultChatId || _vaultProvider.syncing)) {
+      _driveUi.clearSearch();
+      _driveUi.clearSelection();
+      _driveUi.setSection(DriveSection.vault);
+      return;
+    }
+    final gen = ++_switchGeneration;
     try {
       if (chatId == session.primaryVaultChatId) {
         session.activatePrimaryVault();
@@ -206,13 +218,27 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           chatId: chatId,
           title: session.primaryVaultTitle,
         );
+        if (!mounted || gen != _switchGeneration) return;
+        _driveUi.clearSearch();
+        _driveUi.clearSelection();
+        _driveUi.setSection(DriveSection.vault);
       } else {
-        final owned = await _sharedVaultManager.ensureOwnedVault(
+        final owned = await _sharedVaultManager.openOwnedVault(
           chatId,
           session.queue,
           legacyTdApi: session.boot.legacyTdApi,
         );
-        if (!mounted || gen != _switchGeneration || owned == null) return;
+        if (!mounted || gen != _switchGeneration) return;
+        if (owned == null) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                settings.t('action_failed', {'error': 'Vault not available'}),
+              ),
+            ),
+          );
+          return;
+        }
         final title = _sharedVaultProvider.ownedExtraVaults
                 .where((v) => v.chatId == chatId)
                 .firstOrNull
@@ -229,16 +255,53 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           chatId: chatId,
           title: title,
         );
+        if (!mounted || gen != _switchGeneration) return;
+        _driveUi.clearSearch();
+        _driveUi.clearSelection();
+        _driveUi.setSection(DriveSection.vault);
+        if (owned.needsScan) {
+          unawaited(_syncOwnedVaultInBackground(chatId, gen));
+        }
       }
-      if (!mounted || gen != _switchGeneration) return;
-      _driveUi.clearSearch();
-      _driveUi.clearSelection();
-      _driveUi.setSection(DriveSection.vault);
     } catch (e) {
       if (!mounted || gen != _switchGeneration) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(settings.t('action_failed', {'error': '$e'}))),
       );
+    }
+  }
+
+  Future<void> _syncOwnedVaultInBackground(int chatId, int gen) async {
+    final settings = context.read<AppSettingsProvider>();
+    _vaultProvider.setSyncing(true, scanned: 0);
+    var lastRefresh = DateTime.fromMillisecondsSinceEpoch(0);
+    try {
+      await _sharedVaultManager.scanVault(
+        chatId,
+        onProgress: (n) {
+          if (!mounted || gen != _switchGeneration) return;
+          _vaultProvider.setSyncing(true, scanned: n);
+          final now = DateTime.now();
+          if (_vaultProvider.allEntries.isEmpty ||
+              now.difference(lastRefresh).inMilliseconds >= 300) {
+            lastRefresh = now;
+            unawaited(_vaultProvider.refresh());
+          }
+        },
+      );
+      if (!mounted || gen != _switchGeneration) return;
+      await _vaultProvider.refresh();
+      _vaultProvider.setSyncing(false);
+    } catch (e) {
+      if (!mounted || gen != _switchGeneration) return;
+      _vaultProvider.setSyncing(false, error: '$e');
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(settings.t('action_failed', {'error': '$e'}))),
+      );
+    } finally {
+      if (mounted && gen == _switchGeneration && _vaultProvider.syncing) {
+        _vaultProvider.setSyncing(false);
+      }
     }
   }
 
@@ -270,42 +333,6 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(settings.t('action_failed', {'error': '$e'}))),
       );
-    }
-  }
-
-  Future<void> _showOwnedVaultPicker() async {
-    final session = context.read<SessionProvider>();
-    final settings = context.read<AppSettingsProvider>();
-    final vaults = _ownedVaults(session, _sharedVaultProvider);
-    final activeId = session.activeVaultChatId;
-    final picked = await showAppOptionsSheet<String>(
-      context,
-      title: settings.t('vault_switch_title'),
-      options: [
-        for (final v in vaults)
-          AppSheetOption<String>(
-            value: 'vault:${v.chatId}',
-            icon: activeId == v.chatId
-                ? Icons.check_circle_rounded
-                : Icons.cloud_outlined,
-            label: v.title,
-            subtitle: v.chatId == session.primaryVaultChatId
-                ? settings.t('vault_primary_badge')
-                : null,
-          ),
-        AppSheetOption<String>(
-          value: 'create',
-          icon: Icons.add_rounded,
-          label: settings.t('vault_create_action'),
-        ),
-      ],
-    );
-    if (!mounted || picked == null) return;
-    if (picked == 'create') {
-      unawaited(_createOwnedVault());
-    } else if (picked.startsWith('vault:')) {
-      final id = int.tryParse(picked.substring('vault:'.length));
-      if (id != null) unawaited(_switchOwnedVault(id));
     }
   }
 
@@ -805,18 +832,96 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     await _pushPreview(e, localPath, entryDb: entryDb);
   }
 
+  Future<void> _handlePrefetchCovers() async {
+    if (_coverCacheService.isPrefetching) return;
+    final settings = context.read<AppSettingsProvider>();
+    final session = context.read<SessionProvider>();
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(settings.t('cover_prefetch_button')),
+        content: Text(settings.t('cover_prefetch_confirm')),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(settings.t('action_cancel')),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(settings.t('cover_prefetch_button')),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    final isShared = _driveUi.section == DriveSection.sharedVaults &&
+        _sharedVaultProvider.activeVaultId != null;
+    final chatId =
+        isShared ? _sharedVaultProvider.activeVaultId : session.activeVaultChatId;
+    if (chatId == null) return;
+
+    final entries =
+        isShared ? _sharedVaultProvider.allEntries : _vaultProvider.allEntries;
+    final targets = collectVaultCoverTargets(entries);
+    if (targets.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(settings.t('cover_prefetch_empty'))),
+      );
+      return;
+    }
+
+    try {
+      final summary = await _coverCacheService.prefetchCovers(
+        chatId: chatId,
+        targets: targets,
+      );
+      if (!mounted) return;
+      final message = summary.cancelled
+          ? settings.t('cover_prefetch_cancelled', {
+              'processed': '${summary.processed}',
+              'total': '${summary.total}',
+            })
+          : settings.t('cover_prefetch_done', {
+              'downloaded': '${summary.downloaded}',
+              'cached': '${summary.cached}',
+              'failed': '${summary.failed}',
+            });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(message)),
+      );
+      if (summary.downloaded > 0) {
+        if (isShared) {
+          await _sharedVaultProvider.refreshActiveVault();
+        } else {
+          await _vaultProvider.refresh();
+        }
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(settings.t('cover_prefetch_error', {'error': '$e'})),
+        ),
+      );
+    }
+  }
+
   Widget _mainContent() {
     return Consumer2<DriveUiProvider, VaultProvider>(
       builder: (context, ui, vp, _) {
         final session = context.watch<SessionProvider>();
         if (ui.isSearching) {
-          final effectiveSearchScope = (ui.section == DriveSection.vault &&
-                  vp.scope == BrowseScope.folders)
-              ? ui.searchScope
-              : VaultSearchScope.allVault;
+          final inTrash = ui.section == DriveSection.vault &&
+              isTrashOrInTrash(vp.currentFolder);
+          final foldersOnly = ui.section == DriveSection.vault &&
+              !inTrash &&
+              ui.searchFoldersOnly;
           return SearchResultsBody(
             query: ui.searchQuery,
-            searchScope: effectiveSearchScope,
+            searchScope: VaultSearchScope.allVault,
+            foldersOnly: foldersOnly,
+            inTrash: inTrash,
             currentFolder: vp.currentFolder,
             onOpenFile: _openFile,
             onPreviewFile: _previewFile,
@@ -835,8 +940,6 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             },
           );
         }
-        final sv = context.watch<SharedVaultProvider>();
-        final ownedVaults = _ownedVaults(session, sv);
         return switch (ui.section) {
           DriveSection.vault => BrowserScreen(
               onOpenFile: _openFile,
@@ -846,9 +949,6 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               onCreateFolderInCurrent: _createFolderInCurrent,
               onUploadFiles: _uploadFiles,
               onUploadFolder: _uploadFolder,
-              ownedVaults: ownedVaults,
-              activeOwnedVaultId: session.activeVaultChatId,
-              onSwitchVaultPressed: _showOwnedVaultPicker,
             ),
           DriveSection.tags => const TagsScreen(showHeader: false),
           DriveSection.sharedVaults => SharedVaultScreen(
@@ -930,7 +1030,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     }
     return Icon(switch (tabId) {
       AppTabSettings.tabVault =>
-        selected ? Icons.folder_rounded : Icons.folder_outlined,
+        selected ? Icons.home_rounded : Icons.home_outlined,
       AppTabSettings.tabShared =>
         selected ? Icons.people_rounded : Icons.people_outline,
       AppTabSettings.tabTags =>
@@ -939,7 +1039,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         selected ? Icons.delete_rounded : Icons.delete_outline,
       AppTabSettings.tabSettings =>
         selected ? Icons.settings_rounded : Icons.settings_outlined,
-      _ => selected ? Icons.folder_rounded : Icons.folder_outlined,
+      _ => selected ? Icons.home_rounded : Icons.home_outlined,
     });
   }
 
@@ -1049,7 +1149,6 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             child: Scaffold(
               drawer: (!wide && !compact)
                   ? DriveSidebarDrawer(
-                      onNewPressed: canUploadHere ? _showNewActionSheet : null,
                       ownedVaults: ownedVaults,
                       activeOwnedVaultId: session.activeVaultChatId,
                       onSelectOwnedVault: _switchOwnedVault,
@@ -1123,7 +1222,6 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                   children: [
                     if (wide)
                       DriveSidebar(
-                        onNewPressed: canUploadHere ? _showNewActionSheet : null,
                         ownedVaults: ownedVaults,
                         activeOwnedVaultId: session.activeVaultChatId,
                         onSelectOwnedVault: _switchOwnedVault,
@@ -1135,36 +1233,48 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                           Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              Builder(
-                                builder: (ctx) {
+                              StreamBuilder<CoverPrefetchProgress>(
+                                stream: _coverCacheService.prefetchProgress.stream,
+                                initialData: _coverCacheService.currentPrefetch,
+                                builder: (ctx, snap) {
+                                  final progress = snap.data;
+                                  final running = progress?.running == true;
                                   void openTransfers() {
                                     _driveUi.clearSearch();
                                     _driveUi.clearSelection();
                                     _driveUi.setSection(DriveSection.transfers);
                                   }
 
-                                  return DriveTopBar(
-                                    showCompactMenuButton: compact,
-                                    onCompactMenuPressed: () => showVaultMenuSheet(
-                                      ctx,
-                                      onOpenTransfers: openTransfers,
-                                      onNewPressed: canUploadHere ? _showNewActionSheet : null,
-                                      ownedVaults: ownedVaults,
-                                      activeOwnedVaultId: session.activeVaultChatId,
-                                      onSelectOwnedVault: _switchOwnedVault,
-                                      onCreateOwnedVault: _createOwnedVault,
-                                    ),
-                                    showMenuButton: !compact && !wide,
-                                    onMenuPressed: () =>
-                                        Scaffold.of(ctx).openDrawer(),
-                                    onTransfersPressed: compact
-                                        ? openTransfers
-                                        : _driveUi.toggleUploadPanel,
-                                    onRescanPressed: () =>
-                                        showVaultRescanDialog(
-                                      ctx,
-                                      _vaultProvider,
-                                    ),
+                                  return Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                                    children: [
+                                      DriveTopBar(
+                                        showCompactMenuButton: compact,
+                                        onCompactMenuPressed: () => showVaultMenuSheet(
+                                          ctx,
+                                          onOpenTransfers: openTransfers,
+                                          ownedVaults: ownedVaults,
+                                          activeOwnedVaultId: session.activeVaultChatId,
+                                          onSelectOwnedVault: _switchOwnedVault,
+                                          onCreateOwnedVault: _createOwnedVault,
+                                        ),
+                                        showMenuButton: !compact && !wide,
+                                        onMenuPressed: () =>
+                                            Scaffold.of(ctx).openDrawer(),
+                                        onRescanPressed: () =>
+                                            showVaultRescanDialog(
+                                          ctx,
+                                          _vaultProvider,
+                                        ),
+                                        onPrefetchCoversPressed: _handlePrefetchCovers,
+                                        prefetchCoversRunning: running,
+                                      ),
+                                      CoverPrefetchProgressBar(
+                                        progress: progress,
+                                        onCancel: _coverCacheService.cancelPrefetch,
+                                      ),
+                                    ],
                                   );
                                 },
                               ),

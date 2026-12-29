@@ -10,13 +10,13 @@ import '../providers/drive_ui_provider.dart';
 import '../providers/session_provider.dart';
 import '../providers/vault_provider.dart';
 import '../services/cover_cache_service.dart';
-import '../services/telegram/channel_service.dart';
 import '../services/telegram/td_client.dart';
 import '../services/vault_service.dart';
 import '../utils/cover_picker.dart';
 import '../utils/entry_name.dart';
 import '../utils/trash.dart';
 import '../widgets/app_breakpoints.dart';
+import '../widgets/app_skeleton.dart';
 import '../widgets/app_ui_components.dart';
 import '../widgets/drive_breadcrumb.dart';
 import '../widgets/floating_selection_bar.dart';
@@ -35,9 +35,6 @@ class BrowserScreen extends StatefulWidget {
   final VoidCallback onCreateFolderInCurrent;
   final VoidCallback onUploadFiles;
   final VoidCallback onUploadFolder;
-  final List<SharedVaultInfo> ownedVaults;
-  final int? activeOwnedVaultId;
-  final VoidCallback? onSwitchVaultPressed;
 
   const BrowserScreen({
     super.key,
@@ -48,9 +45,6 @@ class BrowserScreen extends StatefulWidget {
     required this.onCreateFolderInCurrent,
     required this.onUploadFiles,
     required this.onUploadFolder,
-    this.ownedVaults = const [],
-    this.activeOwnedVaultId,
-    this.onSwitchVaultPressed,
   });
 
   @override
@@ -497,7 +491,9 @@ class _BrowserScreenState extends State<BrowserScreen> {
     final s = context.watch<AppSettingsProvider>().labels;
     if (vp.scope == BrowseScope.stories) {
       final stories = vp.sortedStories(ui.sortField, ui.sortDirection);
-      if (stories.isEmpty) return _emptyState(context, vp, s);
+      if (stories.isEmpty) {
+        return vp.syncing ? const AppListSkeleton() : _emptyState(context, vp, s);
+      }
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -529,7 +525,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
 
     final listing = vp.sortedListing(ui.sortField, ui.sortDirection);
     if (listing.folders.isEmpty && listing.files.isEmpty) {
-      return _emptyState(context, vp, s);
+      return vp.syncing ? const AppListSkeleton() : _emptyState(context, vp, s);
     }
     final all = vp.allEntries;
     final folderStats = computeSubfolderStats(all, vp.currentFolder);
@@ -591,7 +587,9 @@ class _BrowserScreenState extends State<BrowserScreen> {
 
     if (vp.scope == BrowseScope.stories) {
       final stories = vp.sortedStories(ui.sortField, ui.sortDirection);
-      if (stories.isEmpty) return _emptyState(context, vp, s);
+      if (stories.isEmpty) {
+        return vp.syncing ? const AppListSkeleton() : _emptyState(context, vp, s);
+      }
       final storyCovers = computeStoryCovers(vp.allEntries, stories);
       final hasCovers = storyCovers.values.any((m) => m.hasCover || m.hasFormats);
       final gridDelegate = SliverGridDelegateWithMaxCrossAxisExtent(
@@ -638,7 +636,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
 
     final listing = vp.sortedListing(ui.sortField, ui.sortDirection);
     if (listing.folders.isEmpty && listing.files.isEmpty) {
-      return _emptyState(context, vp, s);
+      return vp.syncing ? const AppListSkeleton() : _emptyState(context, vp, s);
     }
     final subfolderCovers = computeSubfolderCovers(vp.allEntries, vp.currentFolder);
     final hasCovers = subfolderCovers.values.any((m) => m.hasCover || m.hasFormats);
@@ -706,14 +704,6 @@ class _BrowserScreenState extends State<BrowserScreen> {
     final viewMode = ui.viewMode;
     final showBreadcrumb =
         vp.scope == BrowseScope.folders && vp.currentFolder != '/';
-    final showVaultPill = widget.ownedVaults.length > 1 &&
-        !isTrashOrInTrash(vp.currentFolder) &&
-        widget.onSwitchVaultPressed != null;
-    final activeVaultTitle = widget.ownedVaults
-            .where((v) => v.chatId == widget.activeOwnedVaultId)
-            .firstOrNull
-            ?.title ??
-        vp.activeVaultTitle;
 
     if (_lastFolder != vp.currentFolder) {
       _lastFolder = vp.currentFolder;
@@ -775,25 +765,6 @@ class _BrowserScreenState extends State<BrowserScreen> {
           ),
           const Divider(height: 1),
         ],
-        if (showVaultPill) ...[
-          Material(
-            color: Theme.of(context).colorScheme.surface,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: AppCapsulePill(
-                  key: const ValueKey<String>('browser-vault-switcher-pill'),
-                  icon: Icons.cloud_done_outlined,
-                  label: activeVaultTitle,
-                  active: true,
-                  onTap: widget.onSwitchVaultPressed,
-                ),
-              ),
-            ),
-          ),
-          if (!showBreadcrumb) const Divider(height: 1),
-        ],
         if (showBreadcrumb) ...[
           Material(
             color: Theme.of(context).colorScheme.surface,
@@ -803,6 +774,42 @@ class _BrowserScreenState extends State<BrowserScreen> {
               ),
               child: const DriveBreadcrumb(),
             ),
+          ),
+          const Divider(height: 1),
+        ],
+        if (vp.syncing) ...[
+          const LinearProgressIndicator(minHeight: 2),
+          Builder(
+            builder: (ctx) {
+              final theme = Theme.of(ctx);
+              final cs = theme.colorScheme;
+              final s = ctx.watch<AppSettingsProvider>().labels;
+              final statusText = vp.scannedCount > 0
+                  ? '${s['syncing']!} (${vp.scannedCount} ${s['sync_items']!})'
+                  : s['syncing']!;
+              return Material(
+                color: cs.surfaceContainerLow,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                  child: Row(
+                    children: [
+                      Icon(Icons.sync_rounded, size: 14, color: cs.primary),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          statusText,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
           ),
           const Divider(height: 1),
         ],

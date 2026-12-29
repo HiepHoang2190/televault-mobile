@@ -30,6 +30,33 @@ val hasCompleteReleaseSigning =
         releaseKeyAlias != null &&
         releaseKeyPassword != null
 
+val splitPerAbi = project.findProperty("split-per-abi")?.toString()?.toBoolean() == true
+val disableAbiFiltering = project.hasProperty("disable-abi-filtering")
+val platformAbiMap = mapOf(
+    "android-arm" to "armeabi-v7a",
+    "android-arm64" to "arm64-v8a",
+    "android-x64" to "x86_64",
+)
+// Work around Flutter Gradle Plugin populating DEFAULT_PLATFORMS into ndk.abiFilters
+// even when `flutter run` passes `-Ptarget-platform=android-arm64`, which otherwise
+// packs ~84 MB of unused x86_64/armeabi-v7a native libs (TDLib/mpv/sqlite3) into debug APKs.
+val requestedTargetAbis: List<String>? = if (!splitPerAbi && !disableAbiFiltering) {
+    val rawPlatforms = project.findProperty("target-platform")?.toString()?.trim()
+    if (!rawPlatforms.isNullOrEmpty()) {
+        val tokens = rawPlatforms.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        val mapped = tokens.map { platformAbiMap[it] }
+        if (mapped.isNotEmpty() && mapped.all { it != null }) {
+            mapped.filterNotNull().distinct()
+        } else {
+            null
+        }
+    } else {
+        null
+    }
+} else {
+    null
+}
+
 android {
     namespace = "com.televault.televault"
     compileSdk = flutter.compileSdkVersion
@@ -72,6 +99,20 @@ android {
                 signingConfigs.getByName("debug")
             }
         }
+        if (requestedTargetAbis != null) {
+            configureEach {
+                ndk.abiFilters.clear()
+                ndk.abiFilters.addAll(requestedTargetAbis)
+            }
+        }
+    }
+}
+
+androidComponents {
+    // Compress .so libraries in debug APKs only to dramatically cut Wireless ADB
+    // transfer size while keeping release/profile uncompressed (Android 15+ 16KB mmap friendly).
+    onVariants(selector().withBuildType("debug")) { variant ->
+        variant.packaging.jniLibs.useLegacyPackaging.set(true)
     }
 }
 
