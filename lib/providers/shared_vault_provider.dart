@@ -13,6 +13,7 @@ class SharedVaultProvider extends ChangeNotifier {
   String _currentFolder = '/';
   List<String> _folders = [];
   List<VaultEntry> _files = [];
+  List<VaultEntry> _allEntries = const [];
   Map<String, FolderStats> _folderStats = const {};
   bool _loading = false;
   bool _scanning = false;
@@ -57,6 +58,7 @@ class SharedVaultProvider extends ChangeNotifier {
   String get currentFolder => _currentFolder;
   List<String> get folders => _folders;
   List<VaultEntry> get files => _files;
+  List<VaultEntry> get allEntries => _allEntries;
   Map<String, FolderStats> get folderStats => _folderStats;
   bool get loading => _loading;
   bool get scanning => _scanning;
@@ -108,6 +110,7 @@ class SharedVaultProvider extends ChangeNotifier {
     _currentFolder = '/';
     _folders = [];
     _files = [];
+    _allEntries = const [];
     _folderStats = const {};
     _error = null;
     notifyListeners();
@@ -120,6 +123,7 @@ class SharedVaultProvider extends ChangeNotifier {
     _currentFolder = '/';
     _folders = [];
     _files = [];
+    _allEntries = const [];
     _folderStats = const {};
     _error = null;
     notifyListeners();
@@ -163,6 +167,7 @@ class SharedVaultProvider extends ChangeNotifier {
     if (gen != _loadGeneration || _activeVaultId != id || _disposed) return;
     _folders = listing.folders;
     _files = listing.files;
+    _allEntries = allEntries;
     _folderStats = computeSubfolderStats(allEntries, folder);
   }
 

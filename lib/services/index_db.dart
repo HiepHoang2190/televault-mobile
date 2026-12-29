@@ -9,10 +9,27 @@ import 'transfer_service.dart';
 import '../settings/app_settings.dart';
 import '../theme/theme_preset_ids.dart';
 import '../utils/folder_tags.dart';
+import '../utils/search_history.dart';
 import '../utils/search_text.dart';
 import '../utils/trash.dart';
 import '../utils/version_archive.dart';
 import 'cache_manager.dart';
+
+class FolderSearchMatch {
+  final String path;
+  final String name;
+  final String parentPath;
+  final int size;
+  final DateTime mtime;
+
+  const FolderSearchMatch({
+    required this.path,
+    required this.name,
+    required this.parentPath,
+    required this.size,
+    required this.mtime,
+  });
+}
 
 class JournalItem {
   final int id;
@@ -415,6 +432,29 @@ class IndexDb {
 
     final folderTags = await folderTagsIndex();
     final all = await getAll();
+    return _searchFilesInMemory(
+      all,
+      folderTags,
+      query: hasQuery ? trimmedQuery : null,
+      tags: tags,
+      folderPrefix: folderPrefix,
+      directChildrenOnly: directChildrenOnly,
+      includeTrash: includeTrash,
+    );
+  }
+
+  List<VaultEntry> _searchFilesInMemory(
+    List<VaultEntry> all,
+    Map<String, List<String>> folderTags, {
+    String? query,
+    List<String> tags = const [],
+    String? folderPrefix,
+    bool directChildrenOnly = false,
+    bool includeTrash = false,
+  }) {
+    final trimmedQuery = query?.trim();
+    final hasQuery = trimmedQuery != null && trimmedQuery.isNotEmpty;
+    if (!hasQuery && tags.isEmpty) return [];
 
     Iterable<VaultEntry> candidates = all.where(
       (e) =>
@@ -450,6 +490,177 @@ class IndexDb {
 
     results.sort((a, b) => a.path.compareTo(b.path));
     return results;
+  }
+
+  /// Single-pass combined search returning both matching files and folders.
+  Future<({List<VaultEntry> files, List<FolderSearchMatch> folders})>
+      searchEntriesAndFolders({
+    required String query,
+    String? folderPrefix,
+    bool directChildrenOnly = false,
+    bool includeTrash = false,
+  }) async {
+    final trimmedQuery = query.trim();
+    if (trimmedQuery.isEmpty) {
+      return (files: const <VaultEntry>[], folders: const <FolderSearchMatch>[]);
+    }
+    final folderTags = await folderTagsIndex();
+    final all = await getAll();
+    final files = _searchFilesInMemory(
+      all,
+      folderTags,
+      query: trimmedQuery,
+      folderPrefix: folderPrefix,
+      directChildrenOnly: directChildrenOnly,
+      includeTrash: includeTrash,
+    );
+    final folders = _searchFoldersInMemory(
+      all,
+      folderTags,
+      query: trimmedQuery,
+      folderPrefix: folderPrefix,
+      directChildrenOnly: directChildrenOnly,
+      includeTrash: includeTrash,
+    );
+    return (files: files, folders: folders);
+  }
+
+  Future<List<FolderSearchMatch>> searchFolders({
+    required String query,
+    String? folderPrefix,
+    bool directChildrenOnly = false,
+    bool includeTrash = false,
+  }) async {
+    final trimmedQuery = query.trim();
+    if (trimmedQuery.isEmpty) return const [];
+    final folderTags = await folderTagsIndex();
+    final all = await getAll();
+    return _searchFoldersInMemory(
+      all,
+      folderTags,
+      query: trimmedQuery,
+      folderPrefix: folderPrefix,
+      directChildrenOnly: directChildrenOnly,
+      includeTrash: includeTrash,
+    );
+  }
+
+  List<FolderSearchMatch> _searchFoldersInMemory(
+    List<VaultEntry> all,
+    Map<String, List<String>> folderTags, {
+    required String query,
+    String? folderPrefix,
+    bool directChildrenOnly = false,
+    bool includeTrash = false,
+  }) {
+    final trimmedQuery = query.trim();
+    if (trimmedQuery.isEmpty) return const [];
+
+    final normalizedPrefix = normalizeFolderPrefix(folderPrefix);
+    final epoch0 = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+
+    final stats = <String, ({int size, DateTime mtime})>{};
+    void registerFolder(String path, {int addSize = 0, DateTime? mtime}) {
+      if (path == '/' || !path.endsWith('/')) return;
+      if (isArchivedVersionPath(path)) return;
+      if (!includeTrash && (isTrashFolder(path) || isInTrash(path))) return;
+      final prev = stats[path];
+      final nextSize = (prev?.size ?? 0) + addSize;
+      final candidateMtime = mtime ?? epoch0;
+      final nextMtime = (prev == null || candidateMtime.isAfter(prev.mtime))
+          ? candidateMtime
+          : prev.mtime;
+      stats[path] = (size: nextSize, mtime: nextMtime);
+    }
+
+    for (final e in all) {
+      if (isArchivedVersionPath(e.path)) continue;
+      if (e.isDir) {
+        registerFolder(e.path, mtime: e.mtime);
+      }
+      var ancestor = e.parent;
+      while (ancestor != '/') {
+        registerFolder(
+          ancestor,
+          addSize: e.isDir ? 0 : e.size,
+          mtime: e.isDir ? null : e.mtime,
+        );
+        final trimmed = ancestor.substring(0, ancestor.length - 1);
+        final slash = trimmed.lastIndexOf('/');
+        ancestor = slash <= 0 ? '/' : trimmed.substring(0, slash + 1);
+      }
+    }
+
+    final matches = <FolderSearchMatch>[];
+    for (final entry in stats.entries) {
+      final path = entry.key;
+      if (normalizedPrefix != null) {
+        if (!path.startsWith(normalizedPrefix) || path == normalizedPrefix) {
+          continue;
+        }
+        if (directChildrenOnly) {
+          final rest = path.substring(normalizedPrefix.length);
+          final slash = rest.indexOf('/');
+          if (slash != rest.length - 1) continue;
+        }
+      }
+      final trimmed = path.substring(0, path.length - 1);
+      final slash = trimmed.lastIndexOf('/');
+      final name = trimmed.substring(slash + 1);
+      final parentPath = slash <= 0 ? '/' : trimmed.substring(0, slash + 1);
+
+      final tagSet = <String>{};
+      var tagFolder = path;
+      while (tagFolder != '/') {
+        tagSet.addAll(folderTags[tagFolder] ?? const []);
+        final t = tagFolder.substring(0, tagFolder.length - 1);
+        final s = t.lastIndexOf('/');
+        tagFolder = s <= 0 ? '/' : t.substring(0, s + 1);
+      }
+      final tags = tagSet.toList()..sort();
+      // Match against the folder's own name (and tags), not ancestor path segments.
+      if (!entryMatchesSearch(name, tags, trimmedQuery)) continue;
+
+      matches.add(FolderSearchMatch(
+        path: path,
+        name: name,
+        parentPath: parentPath,
+        size: entry.value.size,
+        mtime: entry.value.mtime,
+      ));
+    }
+
+    matches.sort((a, b) => a.path.compareTo(b.path));
+    return matches;
+  }
+
+  Future<List<String>> getSearchHistory() async {
+    final rows = await _db.query('kv', where: 'key = ?', whereArgs: ['search_history']);
+    if (rows.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(rows.first['value'] as String);
+      if (decoded is! List) return const [];
+      var cleaned = <String>[];
+      for (var i = decoded.length - 1; i >= 0; i--) {
+        final item = decoded[i];
+        if (item is String) cleaned = addSearchHistory(cleaned, item);
+      }
+      return cleaned;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<void> setSearchHistory(List<String> items) async {
+    var cleaned = <String>[];
+    for (var i = items.length - 1; i >= 0; i--) {
+      cleaned = addSearchHistory(cleaned, items[i]);
+    }
+    await _db.insert(
+      'kv',
+      {'key': 'search_history', 'value': jsonEncode(cleaned)},
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
   }
 
   Future<Map<String, int>> allTags() async {

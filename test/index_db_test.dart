@@ -400,4 +400,46 @@ void main() {
       ['vault', 'shared', 'tags', 'trash', 'settings'],
     );
   });
+
+  test('searchFolders finds nested folders, excludes trash and archived versions, and persists search history', () async {
+    await db.upsert(VaultEntry(
+      messageId: 1,
+      path: '/Manga/Wind_Breaker/Vol_01.cbz',
+      size: 100,
+      sha256: 's1',
+      mtime: DateTime.utc(2026, 12, 20),
+    ));
+    await db.upsert(VaultEntry(
+      messageId: 2,
+      path: '/Rác/Wind_Breaker_Old/Vol_01.cbz',
+      size: 50,
+      sha256: 's2',
+      mtime: DateTime.utc(2026, 12, 19),
+    ));
+    await db.upsert(VaultEntry(
+      messageId: 3,
+      path: '/.televault-versions/v1/gdrive/changed/1-a/Wind_Breaker/Vol_01.cbz',
+      size: 200,
+      sha256: 's3',
+      mtime: DateTime.utc(2026, 12, 21),
+    ));
+
+    final matches = await db.searchFolders(query: 'win breaker');
+    expect(matches.map((m) => m.path), ['/Manga/Wind_Breaker/']);
+    expect(matches.single.name, 'Wind_Breaker');
+    expect(matches.single.parentPath, '/Manga/');
+    expect(matches.single.size, 100);
+
+    // Searching parent folder name should NOT flood with unrelated child folders.
+    final parentOnly = await db.searchFolders(query: 'Manga');
+    expect(parentOnly.map((m) => m.path), ['/Manga/']);
+
+    final combined = await db.searchEntriesAndFolders(query: 'win breaker');
+    expect(combined.folders.map((m) => m.path), ['/Manga/Wind_Breaker/']);
+    expect(combined.files.map((e) => e.messageId), [1]);
+
+    expect(await db.getSearchHistory(), isEmpty);
+    await db.setSearchHistory(['Wind Breaker', 'One Piece', 'wind breaker']);
+    expect(await db.getSearchHistory(), ['Wind Breaker', 'One Piece']);
+  });
 }

@@ -20,6 +20,7 @@ import '../providers/session_provider.dart';
 import '../providers/shared_vault_provider.dart';
 import '../providers/vault_provider.dart';
 import '../services/cache_manager.dart';
+import '../services/cover_cache_service.dart';
 import '../services/file_export.dart';
 import '../services/file_intake.dart';
 import '../services/index_db.dart';
@@ -29,6 +30,7 @@ import '../services/transfer_service.dart';
 import '../services/vault_service.dart';
 import '../settings/app_settings.dart';
 import '../utils/entry_name.dart';
+import '../utils/search_history.dart';
 import '../utils/trash.dart';
 import '../widgets/app_ui_components.dart';
 import '../widgets/app_update_banner.dart';
@@ -60,6 +62,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   late final DriveUiProvider _driveUi;
   late final SharedVaultManager _sharedVaultManager;
   late final SharedVaultProvider _sharedVaultProvider;
+  late final CoverCacheService _coverCacheService;
 
   StreamSubscription<void>? _channelSub;
   StreamSubscription<List<SharedMediaFile>>? _shareSub;
@@ -87,6 +90,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       dbFactory: session.boot.dbFactory,
     );
     _sharedVaultProvider = SharedVaultProvider(_sharedVaultManager);
+    _coverCacheService = CoverCacheService(
+      td: session.boot.td,
+      cacheRootPath: p.join(session.boot.auth.databaseDirectory, 'covers'),
+    );
 
     _vaultProvider.refresh();
     _channelSub = session.channel!.changes.stream.listen((_) => _vaultProvider.refresh());
@@ -153,6 +160,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     _shareSub?.cancel();
     _queueSub?.cancel();
     _sharedVaultProvider.dispose();
+    _coverCacheService.dispose();
     unawaited(_sharedVaultManager.dispose());
     _vaultProvider.dispose();
     _driveUi.dispose();
@@ -795,6 +803,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   Widget _mainContent() {
     return Consumer2<DriveUiProvider, VaultProvider>(
       builder: (context, ui, vp, _) {
+        final session = context.watch<SessionProvider>();
         if (ui.isSearching) {
           final effectiveSearchScope = (ui.section == DriveSection.vault &&
                   vp.scope == BrowseScope.folders)
@@ -807,9 +816,20 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             onOpenFile: _openFile,
             onPreviewFile: _previewFile,
             onSaveFile: _saveFile,
+            onOpenFolder: (folderPath) {
+              final q = ui.searchQuery.trim();
+              if (q.isNotEmpty) {
+                final db = session.accountDb;
+                unawaited(() async {
+                  final prev = await db.getSearchHistory();
+                  await db.setSearchHistory(addSearchHistory(prev, q));
+                }());
+              }
+              _driveUi.openFolderFromSearch();
+              _vaultProvider.goTo(folderPath);
+            },
           );
         }
-        final session = context.watch<SessionProvider>();
         final sv = context.watch<SharedVaultProvider>();
         final ownedVaults = _ownedVaults(session, sv);
         return switch (ui.section) {
@@ -925,6 +945,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         ChangeNotifierProvider.value(value: _vaultProvider),
         ChangeNotifierProvider.value(value: _driveUi),
         ChangeNotifierProvider.value(value: _sharedVaultProvider),
+        Provider<CoverCacheService>.value(value: _coverCacheService),
       ],
       child: LayoutBuilder(
         builder: (context, constraints) {

@@ -9,9 +9,11 @@ import '../providers/app_settings_provider.dart';
 import '../providers/drive_ui_provider.dart';
 import '../providers/session_provider.dart';
 import '../providers/vault_provider.dart';
+import '../services/cover_cache_service.dart';
 import '../services/telegram/channel_service.dart';
 import '../services/telegram/td_client.dart';
 import '../services/vault_service.dart';
+import '../utils/cover_picker.dart';
 import '../utils/entry_name.dart';
 import '../utils/trash.dart';
 import '../widgets/app_breakpoints.dart';
@@ -580,20 +582,26 @@ class _BrowserScreenState extends State<BrowserScreen> {
     final s = context.watch<AppSettingsProvider>().labels;
     final compact = AppBreakpoints.isCompact(context);
     final hPad = AppBreakpoints.horizontalInset(context);
-    final scaledHeight = math.max(
-      152.0,
-      110.0 + MediaQuery.textScalerOf(context).scale(14) * 3.0,
-    );
-    final gridDelegate = SliverGridDelegateWithMaxCrossAxisExtent(
-      maxCrossAxisExtent: compact ? 176.0 : 180.0,
-      mainAxisSpacing: 12,
-      crossAxisSpacing: 12,
-      mainAxisExtent: scaledHeight,
-    );
+    final scaled = MediaQuery.textScalerOf(context).scale(14);
+    final activeChatId = context.read<SessionProvider>().activeVaultChatId;
+    CoverCacheService? coverService;
+    try {
+      coverService = context.read<CoverCacheService>();
+    } catch (_) {}
 
     if (vp.scope == BrowseScope.stories) {
       final stories = vp.sortedStories(ui.sortField, ui.sortDirection);
       if (stories.isEmpty) return _emptyState(context, vp, s);
+      final storyCovers = computeStoryCovers(vp.allEntries, stories);
+      final hasCovers = storyCovers.values.any((m) => m.hasCover || m.hasFormats);
+      final gridDelegate = SliverGridDelegateWithMaxCrossAxisExtent(
+        maxCrossAxisExtent: compact ? 176.0 : 180.0,
+        mainAxisSpacing: 12,
+        crossAxisSpacing: 12,
+        mainAxisExtent: hasCovers
+            ? math.max(216.0, 170.0 + scaled * 3.0)
+            : math.max(152.0, 110.0 + scaled * 3.0),
+      );
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -606,9 +614,15 @@ class _BrowserScreenState extends State<BrowserScreen> {
               itemCount: stories.length,
               itemBuilder: (_, i) {
                 final story = stories[i];
+                final meta = storyCovers[story.path];
                 return VaultFolderGridTile(
                   name: story.name,
                   subtitle: story.subtext.isNotEmpty ? story.subtext : null,
+                  chatId: activeChatId,
+                  coverMessageId: meta?.coverMessageId,
+                  coverLocalPath: meta?.coverLocalPath,
+                  formats: meta?.formats ?? const [],
+                  coverService: coverService,
                   onOpen: () {
                     ui.clearSelection();
                     vp.goTo(story.path);
@@ -626,6 +640,16 @@ class _BrowserScreenState extends State<BrowserScreen> {
     if (listing.folders.isEmpty && listing.files.isEmpty) {
       return _emptyState(context, vp, s);
     }
+    final subfolderCovers = computeSubfolderCovers(vp.allEntries, vp.currentFolder);
+    final hasCovers = subfolderCovers.values.any((m) => m.hasCover || m.hasFormats);
+    final gridDelegate = SliverGridDelegateWithMaxCrossAxisExtent(
+      maxCrossAxisExtent: compact ? 176.0 : 180.0,
+      mainAxisSpacing: 12,
+      crossAxisSpacing: 12,
+      mainAxisExtent: hasCovers
+          ? math.max(216.0, 170.0 + scaled * 3.0)
+          : math.max(152.0, 110.0 + scaled * 3.0),
+    );
     final totalCount = listing.folders.length + listing.files.length;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -641,8 +665,14 @@ class _BrowserScreenState extends State<BrowserScreen> {
               if (i < listing.folders.length) {
                 final name = listing.folders[i];
                 final folderPath = '${vp.currentFolder}$name/';
+                final meta = subfolderCovers[name];
                 return VaultFolderGridTile(
                   name: name,
+                  chatId: activeChatId,
+                  coverMessageId: meta?.coverMessageId,
+                  coverLocalPath: meta?.coverLocalPath,
+                  formats: meta?.formats ?? const [],
+                  coverService: coverService,
                   onOpen: () {
                     ui.clearSelection();
                     vp.goTo(folderPath);
@@ -653,6 +683,8 @@ class _BrowserScreenState extends State<BrowserScreen> {
               final entry = listing.files[i - listing.folders.length];
               return VaultFileGridTile(
                 entry: entry,
+                chatId: activeChatId,
+                coverService: coverService,
                 selected: ui.isSelected(entry.messageId),
                 onTap: () => _handleFileTap(entry, listing.files),
                 onDoubleTap: isInTrash(entry.path) ? () {} : () => widget.onOpenFile(entry),
@@ -693,6 +725,56 @@ class _BrowserScreenState extends State<BrowserScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (ui.returnSearchQuery != null) ...[
+          Builder(
+            builder: (ctx) {
+              final theme = Theme.of(ctx);
+              final cs = theme.colorScheme;
+              final settings = ctx.watch<AppSettingsProvider>();
+              final q = ui.returnSearchQuery!;
+              return Material(
+                color: AppUiTokens.softPrimaryFill(cs, theme.brightness),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(8, 4, 4, 4),
+                  child: Row(
+                    children: [
+                      Icon(Icons.arrow_back_rounded, size: 16, color: cs.primary),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: InkWell(
+                          key: const ValueKey<String>('return-to-search-btn'),
+                          onTap: ui.restoreSavedSearch,
+                          borderRadius: BorderRadius.circular(6),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 4),
+                            child: Text(
+                              settings.t('search_return_banner', {'query': q}),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: cs.primary,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        key: const ValueKey<String>('dismiss-return-search-btn'),
+                        icon: Icon(Icons.close_rounded, size: 16, color: cs.primary),
+                        visualDensity: VisualDensity.compact,
+                        constraints: const BoxConstraints.tightFor(width: 32, height: 32),
+                        padding: EdgeInsets.zero,
+                        onPressed: ui.clearReturnSearch,
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+          const Divider(height: 1),
+        ],
         if (showVaultPill) ...[
           Material(
             color: Theme.of(context).colorScheme.surface,

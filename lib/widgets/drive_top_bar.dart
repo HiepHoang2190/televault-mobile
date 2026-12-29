@@ -9,6 +9,7 @@ import '../providers/shared_vault_provider.dart';
 import '../providers/vault_provider.dart';
 import '../screens/transfers_screen.dart';
 import '../services/transfer_service.dart';
+import '../utils/search_history.dart';
 import '../utils/trash.dart';
 import 'app_ui_components.dart';
 import 'browse_scope_dropdown.dart';
@@ -45,6 +46,7 @@ class _DriveTopBarState extends State<DriveTopBar> {
   late final TextEditingController _controller;
   late final FocusNode _focusNode;
   DriveSection? _lastSection;
+  List<String> _searchHistory = const [];
 
   @override
   void initState() {
@@ -54,11 +56,52 @@ class _DriveTopBarState extends State<DriveTopBar> {
       initialQuery = context.read<DriveUiProvider>().searchQuery;
     } catch (_) {}
     _controller = TextEditingController(text: initialQuery);
-    _focusNode = FocusNode();
+    _focusNode = FocusNode()..addListener(_onFocusChange);
+  }
+
+  void _onFocusChange() {
+    if (_focusNode.hasFocus) {
+      _loadSearchHistory();
+    }
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _loadSearchHistory() async {
+    try {
+      final session = context.read<SessionProvider>();
+      if (!session.hasBoot) return;
+      final loaded = await session.accountDb.getSearchHistory();
+      if (mounted) setState(() => _searchHistory = loaded);
+    } catch (_) {}
+  }
+
+  Future<void> _saveSearchTerm(String query) async {
+    final trimmed = query.trim();
+    if (trimmed.isEmpty) return;
+    try {
+      final session = context.read<SessionProvider>();
+      if (!session.hasBoot) return;
+      final latest = await session.accountDb.getSearchHistory();
+      final next = addSearchHistory(latest, trimmed);
+      await session.accountDb.setSearchHistory(next);
+      if (mounted) setState(() => _searchHistory = next);
+    } catch (_) {}
+  }
+
+  Future<void> _removeSearchTerm(String query) async {
+    try {
+      final session = context.read<SessionProvider>();
+      if (!session.hasBoot) return;
+      final latest = await session.accountDb.getSearchHistory();
+      final next = removeSearchHistoryItem(latest, query);
+      await session.accountDb.setSearchHistory(next);
+      if (mounted) setState(() => _searchHistory = next);
+    } catch (_) {}
   }
 
   @override
   void dispose() {
+    _focusNode.removeListener(_onFocusChange);
     _focusNode.dispose();
     _controller.dispose();
     super.dispose();
@@ -414,23 +457,79 @@ class _DriveTopBarState extends State<DriveTopBar> {
                     final showScopePill = vp != null &&
                         ui.section == DriveSection.vault &&
                         vp.scope == BrowseScope.folders;
-                    return AppSearchCapsule(
-                      controller: _controller,
-                      focusNode: _focusNode,
-                      hintText: s['search_hint']!,
-                      clearTooltip:
-                          s['search_clear_tooltip'] ?? s['deselect_tooltip'],
-                      onChanged: ui.setSearchQuery,
-                      onCleared: ui.clearSearch,
-                      trailing: showScopePill
-                          ? _SearchScopePill(
-                              scope: ui.searchScope,
-                              inTrash: inTrash,
-                              maxWidth: maxScopeWidth,
-                              labels: s,
-                              onTap: ui.toggleSearchScope,
-                            )
-                          : null,
+                    return Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        AppSearchCapsule(
+                          controller: _controller,
+                          focusNode: _focusNode,
+                          hintText: s['search_hint']!,
+                          clearTooltip:
+                              s['search_clear_tooltip'] ?? s['deselect_tooltip'],
+                          onChanged: ui.setSearchQuery,
+                          onSubmitted: (q) => _saveSearchTerm(q),
+                          onCleared: ui.clearSearch,
+                          trailing: showScopePill
+                              ? _SearchScopePill(
+                                  scope: ui.searchScope,
+                                  inTrash: inTrash,
+                                  maxWidth: maxScopeWidth,
+                                  labels: s,
+                                  onTap: ui.toggleSearchScope,
+                                )
+                              : null,
+                        ),
+                        if (_focusNode.hasFocus &&
+                            ui.searchQuery.trim().isEmpty &&
+                            _searchHistory.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 6),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  s['search_recent_title'] ?? 'Recent searches',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    color: cs.onSurfaceVariant,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                const SizedBox(height: 4),
+                                Wrap(
+                                  spacing: 6,
+                                  runSpacing: 6,
+                                  children: [
+                                    for (final term in _searchHistory.take(6))
+                                      InputChip(
+                                        label: Text(
+                                          term,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(fontSize: 12),
+                                        ),
+                                        avatar: const Icon(Icons.history_rounded, size: 14),
+                                        visualDensity: VisualDensity.compact,
+                                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                        onPressed: () {
+                                          _controller.value = TextEditingValue(
+                                            text: term,
+                                            selection: TextSelection.collapsed(offset: term.length),
+                                          );
+                                          ui.setSearchQuery(term);
+                                          _saveSearchTerm(term);
+                                        },
+                                        onDeleted: () => _removeSearchTerm(term),
+                                      ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                      ],
                     );
                   },
                 ),

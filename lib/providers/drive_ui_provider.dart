@@ -17,6 +17,8 @@ class DriveUiProvider extends ChangeNotifier {
   bool dragHover = false;
   String searchQuery = '';
   VaultSearchScope searchScope = VaultSearchScope.allVault;
+  String? returnSearchQuery;
+  VaultSearchScope? returnSearchScope;
 
   bool get isSearching => searchQuery.trim().isNotEmpty;
 
@@ -67,23 +69,63 @@ class DriveUiProvider extends ChangeNotifier {
   void setSection(DriveSection value) {
     final resetScope =
         value != DriveSection.vault && searchScope != VaultSearchScope.allVault;
-    if (section == value && !resetScope) return;
+    final clearReturn = value != DriveSection.vault && returnSearchQuery != null;
+    if (section == value && !resetScope && !clearReturn) return;
     section = value;
     if (value != DriveSection.vault) {
       searchScope = VaultSearchScope.allVault;
+      returnSearchQuery = null;
+      returnSearchScope = null;
     }
     notifyListeners();
   }
 
   void setSearchQuery(String value) {
-    if (searchQuery == value) return;
+    final clearReturn = value.trim().isNotEmpty && returnSearchQuery != null;
+    if (searchQuery == value && !clearReturn) return;
     searchQuery = value;
+    if (clearReturn) {
+      returnSearchQuery = null;
+      returnSearchScope = null;
+    }
     notifyListeners();
   }
 
   void clearSearch() {
     if (searchQuery.isEmpty) return;
     searchQuery = '';
+    notifyListeners();
+  }
+
+  void openFolderFromSearch() {
+    final trimmed = searchQuery.trim();
+    if (trimmed.isNotEmpty) {
+      returnSearchQuery = trimmed;
+      returnSearchScope = searchScope;
+    }
+    searchQuery = '';
+    selectedMessageIds.clear();
+    lastSelectedMessageId = null;
+    section = DriveSection.vault;
+    notifyListeners();
+  }
+
+  void restoreSavedSearch() {
+    final saved = returnSearchQuery;
+    if (saved == null || saved.isEmpty) return;
+    searchQuery = saved;
+    searchScope = returnSearchScope ?? VaultSearchScope.allVault;
+    returnSearchQuery = null;
+    returnSearchScope = null;
+    selectedMessageIds.clear();
+    lastSelectedMessageId = null;
+    notifyListeners();
+  }
+
+  void clearReturnSearch() {
+    if (returnSearchQuery == null && returnSearchScope == null) return;
+    returnSearchQuery = null;
+    returnSearchScope = null;
     notifyListeners();
   }
 

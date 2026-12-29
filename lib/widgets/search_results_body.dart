@@ -28,6 +28,7 @@ class SearchResultsBody extends StatefulWidget {
   final void Function(VaultEntry) onOpenFile;
   final void Function(VaultEntry) onPreviewFile;
   final Future<void> Function(VaultEntry) onSaveFile;
+  final ValueChanged<String>? onOpenFolder;
 
   const SearchResultsBody({
     super.key,
@@ -37,6 +38,7 @@ class SearchResultsBody extends StatefulWidget {
     required this.onOpenFile,
     required this.onPreviewFile,
     required this.onSaveFile,
+    this.onOpenFolder,
   });
 
   @override
@@ -45,6 +47,7 @@ class SearchResultsBody extends StatefulWidget {
 
 class _SearchResultsBodyState extends State<SearchResultsBody> {
   List<VaultEntry> _results = [];
+  List<FolderSearchMatch> _folders = [];
   var _loading = false;
   var _searchGen = 0;
 
@@ -75,6 +78,7 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
     if (trimmed.isEmpty) {
       setState(() {
         _results = [];
+        _folders = [];
         _loading = false;
       });
       return;
@@ -85,23 +89,25 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
       final bool scoped = widget.searchScope == VaultSearchScope.currentFolder;
       final String normalizedFolder =
           IndexDb.normalizeFolderPrefix(widget.currentFolder) ?? '/';
-      final results = scoped
-          ? await db.search(
+      final combined = scoped
+          ? await db.searchEntriesAndFolders(
               query: trimmed,
               folderPrefix: normalizedFolder,
               directChildrenOnly: normalizedFolder == '/',
               includeTrash: isTrashOrInTrash(normalizedFolder),
             )
-          : await db.search(query: trimmed);
+          : await db.searchEntriesAndFolders(query: trimmed);
       if (!mounted || gen != _searchGen) return;
       setState(() {
-        _results = results.where((e) => !e.isDir).toList();
+        _results = combined.files.where((e) => !e.isDir).toList();
+        _folders = widget.onOpenFolder == null ? const [] : combined.folders;
         _loading = false;
       });
     } catch (e) {
       if (!mounted || gen != _searchGen) return;
       setState(() {
         _results = [];
+        _folders = [];
         _loading = false;
       });
       _showError(e);
@@ -373,7 +379,9 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
     if (_loading) return const AppListSkeleton();
 
     final files = _visibleFiles(ui);
-    if (files.isEmpty) {
+    final folders = _folders;
+    final totalCount = folders.length + files.length;
+    if (totalCount == 0) {
       return AppEmptyState(
         icon: Icons.search_off_rounded,
         title: settings.t('search_no_results', {'query': trimmed}),
@@ -389,7 +397,7 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
               Padding(
                 padding: EdgeInsets.fromLTRB(hPad, 10, hPad, 2),
                 child: Text(
-                  settings.t('search_results_count', {'count': '${files.length}'}),
+                  settings.t('search_results_count', {'count': '$totalCount'}),
                   style: theme.textTheme.bodySmall?.copyWith(
                     fontWeight: FontWeight.w600,
                     color: theme.colorScheme.onSurfaceVariant,
@@ -398,7 +406,7 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
               ),
             if (compact)
               VaultCompactSortBar(
-                totalCount: files.length,
+                totalCount: totalCount,
                 sortField: ui.sortField,
                 sortDirection: ui.sortDirection,
                 onSort: ui.setSort,
@@ -426,9 +434,17 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
                         crossAxisSpacing: 12,
                         mainAxisSpacing: 12,
                       ),
-                      itemCount: files.length,
+                      itemCount: totalCount,
                       itemBuilder: (context, i) {
-                        final entry = files[i];
+                        if (i < folders.length) {
+                          final folder = folders[i];
+                          return VaultFolderGridTile(
+                            name: folder.name,
+                            subtitle: folder.parentPath == '/' ? null : folder.parentPath,
+                            onOpen: () => widget.onOpenFolder?.call(folder.path),
+                          );
+                        }
+                        final entry = files[i - folders.length];
                         return VaultFileGridTile(
                           entry: entry,
                           selected: ui.isSelected(entry.messageId),
@@ -446,9 +462,19 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
                     )
                   : ListView.builder(
                       padding: const EdgeInsets.only(bottom: 88),
-                      itemCount: files.length,
+                      itemCount: totalCount,
                       itemBuilder: (context, i) {
-                        final entry = files[i];
+                        if (i < folders.length) {
+                          final folder = folders[i];
+                          return VaultFolderListRow(
+                            name: folder.name,
+                            subtitle: folder.parentPath == '/' ? null : folder.parentPath,
+                            mtime: folder.mtime,
+                            size: folder.size,
+                            onOpen: () => widget.onOpenFolder?.call(folder.path),
+                          );
+                        }
+                        final entry = files[i - folders.length];
                         return VaultFileListRow(
                           entry: entry,
                           selected: ui.isSelected(entry.messageId),

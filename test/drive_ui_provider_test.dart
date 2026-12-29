@@ -54,4 +54,26 @@ void main() {
     expect(ui.selectedMessageIds, isEmpty);
     expect(ui.lastSelectedMessageId, isNull);
   });
+
+  test('openFolderFromSearch and restoreSavedSearch preserve query and scope', () {
+    final ui = DriveUiProvider();
+    ui.setSearchQuery('Naruto');
+    ui.setSearchScope(VaultSearchScope.currentFolder);
+    ui.selectOnly(7);
+
+    ui.openFolderFromSearch();
+    expect(ui.isSearching, isFalse);
+    expect(ui.returnSearchQuery, 'Naruto');
+    expect(ui.returnSearchScope, VaultSearchScope.currentFolder);
+    expect(ui.selectedMessageIds, isEmpty);
+
+    ui.restoreSavedSearch();
+    expect(ui.searchQuery, 'Naruto');
+    expect(ui.searchScope, VaultSearchScope.currentFolder);
+    expect(ui.returnSearchQuery, isNull);
+
+    ui.openFolderFromSearch();
+    ui.setSection(DriveSection.settings);
+    expect(ui.returnSearchQuery, isNull);
+  });
 }

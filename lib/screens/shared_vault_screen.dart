@@ -7,6 +7,8 @@ import '../models/vault_entry.dart';
 import '../providers/app_settings_provider.dart';
 import '../providers/drive_ui_provider.dart';
 import '../providers/shared_vault_provider.dart';
+import '../services/cover_cache_service.dart';
+import '../utils/cover_picker.dart';
 import '../widgets/app_breakpoints.dart';
 import '../widgets/app_skeleton.dart';
 import '../widgets/app_ui_components.dart';
@@ -429,60 +431,82 @@ class SharedVaultScreen extends StatelessWidget {
                                     );
                                   },
                                 )
-                              : GridView.builder(
-                                  padding: EdgeInsets.fromLTRB(
-                                    hPad,
-                                    12,
-                                    hPad,
-                                    24,
-                                  ),
-                                  gridDelegate:
-                                      SliverGridDelegateWithMaxCrossAxisExtent(
-                                    maxCrossAxisExtent: compact ? 176.0 : 180.0,
-                                    mainAxisSpacing: 12,
-                                    crossAxisSpacing: 12,
-                                    mainAxisExtent: math.max(
-                                      152.0,
-                                      110.0 +
-                                          MediaQuery.textScalerOf(context)
-                                                  .scale(14) *
-                                              3.0,
-                                    ),
-                                  ),
-                                  itemCount: totalCount,
-                                  itemBuilder: (context, i) {
-                                    if (i < sv.folders.length) {
-                                      final folder = sv.folders[i];
-                                      return VaultFolderGridTile(
-                                        name: folder,
-                                        onOpen: () => sv.goTo(
-                                          '${sv.currentFolder}$folder/',
-                                        ),
-                                      );
-                                    }
-                                    final file =
-                                        sv.files[i - sv.folders.length];
-                                    return VaultFileGridTile(
-                                      entry: file,
-                                      selected: false,
-                                      onTap: () => onPreview(chatId, file),
-                                      onDoubleTap: () =>
-                                          onPreview(chatId, file),
-                                      onSecondaryTapUp: (details) =>
-                                          _showFileAction(
-                                        context,
-                                        chatId,
-                                        file,
-                                        details,
+                              : Builder(
+                                  builder: (context) {
+                                    final covers = computeSubfolderCovers(
+                                      sv.allEntries,
+                                      sv.currentFolder,
+                                    );
+                                    final hasCovers = covers.values.any(
+                                      (m) => m.hasCover || m.hasFormats,
+                                    );
+                                    CoverCacheService? coverService;
+                                    try {
+                                      coverService = context.read<CoverCacheService>();
+                                    } catch (_) {}
+                                    final scaled =
+                                        MediaQuery.textScalerOf(context).scale(14);
+                                    return GridView.builder(
+                                      padding: EdgeInsets.fromLTRB(
+                                        hPad,
+                                        12,
+                                        hPad,
+                                        24,
                                       ),
-                                      menuBuilder: _readOnlyFileMenu,
-                                      onAction: (action) {
-                                        if (action == 'preview') {
-                                          onPreview(chatId, file);
-                                        } else if (action == 'save' ||
-                                            action == 'download') {
-                                          onDownload(chatId, file);
+                                      gridDelegate:
+                                          SliverGridDelegateWithMaxCrossAxisExtent(
+                                        maxCrossAxisExtent:
+                                            compact ? 176.0 : 180.0,
+                                        mainAxisSpacing: 12,
+                                        crossAxisSpacing: 12,
+                                        mainAxisExtent: hasCovers
+                                            ? math.max(216.0, 170.0 + scaled * 3.0)
+                                            : math.max(152.0, 110.0 + scaled * 3.0),
+                                      ),
+                                      itemCount: totalCount,
+                                      itemBuilder: (context, i) {
+                                        if (i < sv.folders.length) {
+                                          final folder = sv.folders[i];
+                                          final meta = covers[folder];
+                                          return VaultFolderGridTile(
+                                            name: folder,
+                                            chatId: chatId,
+                                            coverMessageId: meta?.coverMessageId,
+                                            coverLocalPath: meta?.coverLocalPath,
+                                            formats: meta?.formats ?? const [],
+                                            coverService: coverService,
+                                            onOpen: () => sv.goTo(
+                                              '${sv.currentFolder}$folder/',
+                                            ),
+                                          );
                                         }
+                                        final file =
+                                            sv.files[i - sv.folders.length];
+                                        return VaultFileGridTile(
+                                          entry: file,
+                                          chatId: chatId,
+                                          coverService: coverService,
+                                          selected: false,
+                                          onTap: () => onPreview(chatId, file),
+                                          onDoubleTap: () =>
+                                              onPreview(chatId, file),
+                                          onSecondaryTapUp: (details) =>
+                                              _showFileAction(
+                                            context,
+                                            chatId,
+                                            file,
+                                            details,
+                                          ),
+                                          menuBuilder: _readOnlyFileMenu,
+                                          onAction: (action) {
+                                            if (action == 'preview') {
+                                              onPreview(chatId, file);
+                                            } else if (action == 'save' ||
+                                            action == 'download') {
+                                              onDownload(chatId, file);
+                                            }
+                                          },
+                                        );
                                       },
                                     );
                                   },

@@ -6,11 +6,14 @@ import 'package:provider/provider.dart';
 import '../models/vault_entry.dart';
 import '../models/vault_tree.dart';
 import '../providers/app_settings_provider.dart';
+import '../services/cover_cache_service.dart';
+import '../utils/cover_picker.dart';
 import '../utils/trash.dart';
 import 'app_breakpoints.dart';
 import 'app_ui_components.dart';
 import 'drive_file_icon.dart';
 import 'entry_tile.dart';
+import 'vault_cover_thumbnail.dart';
 import 'vault_menu_items.dart';
 
 String formatMtime(DateTime dt) => DateFormat.yMMMd().format(dt.toLocal());
@@ -468,6 +471,11 @@ class VaultFolderGridTile extends StatelessWidget {
   final VoidCallback onOpen;
   final Widget? menu;
   final void Function(TapUpDetails details)? onSecondaryTapUp;
+  final int? chatId;
+  final int? coverMessageId;
+  final String? coverLocalPath;
+  final List<String> formats;
+  final CoverCacheService? coverService;
 
   const VaultFolderGridTile({
     super.key,
@@ -476,6 +484,11 @@ class VaultFolderGridTile extends StatelessWidget {
     required this.onOpen,
     this.menu,
     this.onSecondaryTapUp,
+    this.chatId,
+    this.coverMessageId,
+    this.coverLocalPath,
+    this.formats = const [],
+    this.coverService,
   });
 
   @override
@@ -483,6 +496,133 @@ class VaultFolderGridTile extends StatelessWidget {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
+    final useBookshelf = coverMessageId != null || formats.isNotEmpty;
+
+    if (useBookshelf) {
+      final placeholder = ColoredBox(
+        color: cs.primary.withValues(alpha: 0.08),
+        child: Center(
+          child: DriveFileIcon(
+            name: name,
+            isFolder: true,
+            folderColor: cs.primary,
+            size: 36,
+          ),
+        ),
+      );
+      final coverWidget = (coverMessageId != null && (chatId != null || coverLocalPath != null))
+          ? VaultCoverThumbnail(
+              chatId: chatId ?? 0,
+              messageId: coverMessageId!,
+              initialLocalPath: coverLocalPath,
+              coverService: coverService,
+              placeholder: placeholder,
+            )
+          : placeholder;
+
+      return GestureDetector(
+        onSecondaryTapUp: onSecondaryTapUp,
+        child: Material(
+          color: isDark ? cs.surfaceContainer : cs.surfaceContainerLow,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(AppUiTokens.cardRadius),
+            side: BorderSide(
+              color: cs.outlineVariant.withValues(alpha: isDark ? 0.55 : 0.45),
+            ),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: onOpen,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      coverWidget,
+                      if (formats.isNotEmpty)
+                        Positioned(
+                          left: 6,
+                          top: 6,
+                          right: menu != null ? 42 : 6,
+                          child: Align(
+                            alignment: Alignment.topLeft,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.black.withValues(alpha: 0.68),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                formats.map((f) => f.toUpperCase()).join(' · '),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w700,
+                                  letterSpacing: 0.3,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      if (menu != null)
+                        Positioned(
+                          top: 4,
+                          right: 4,
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: cs.surface.withValues(alpha: 0.78),
+                              shape: BoxShape.circle,
+                            ),
+                            child: menu!,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        name,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          fontWeight: FontWeight.w600,
+                          height: 1.2,
+                        ),
+                      ),
+                      if (subtitle != null && subtitle!.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          subtitle!,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            fontSize: 11.5,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
     return GestureDetector(
       onSecondaryTapUp: onSecondaryTapUp,
       child: Material(
@@ -563,6 +703,8 @@ class VaultFileGridTile extends StatelessWidget {
   final void Function(TapUpDetails details) onSecondaryTapUp;
   final void Function(String action) onAction;
   final List<PopupMenuEntry<String>> Function(BuildContext context)? menuBuilder;
+  final int? chatId;
+  final CoverCacheService? coverService;
 
   const VaultFileGridTile({
     super.key,
@@ -574,6 +716,8 @@ class VaultFileGridTile extends StatelessWidget {
     required this.onSecondaryTapUp,
     required this.onAction,
     this.menuBuilder,
+    this.chatId,
+    this.coverService,
   });
 
   @override
@@ -584,6 +728,108 @@ class VaultFileGridTile extends StatelessWidget {
     final bg = selected
         ? cs.primaryContainer.withValues(alpha: 0.45)
         : (isDark ? cs.surfaceContainer : cs.surfaceContainerLow);
+    final showImagePreview = isCoverImageFile(entry.name) &&
+        (entry.localPath != null || (chatId != null && coverService != null));
+
+    if (showImagePreview) {
+      final placeholder = ColoredBox(
+        color: cs.surfaceContainerHighest.withValues(alpha: 0.6),
+        child: Center(
+          child: DriveFileIcon(
+            name: entry.name,
+            isDownloaded: entry.localPath != null,
+            size: 28,
+          ),
+        ),
+      );
+      return GestureDetector(
+        onSecondaryTapUp: onSecondaryTapUp,
+        child: Material(
+          color: bg,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(AppUiTokens.cardRadius),
+            side: BorderSide(
+              color: selected
+                  ? cs.primary
+                  : cs.outlineVariant.withValues(alpha: isDark ? 0.55 : 0.45),
+              width: selected ? 1.6 : 1.0,
+            ),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: onTap,
+            onDoubleTap: onDoubleTap,
+            onLongPress: onLongPress,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      VaultCoverThumbnail(
+                        chatId: chatId ?? 0,
+                        messageId: entry.messageId,
+                        initialLocalPath: entry.localPath,
+                        coverService: coverService,
+                        placeholder: placeholder,
+                      ),
+                      Positioned(
+                        top: 4,
+                        right: 4,
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: cs.surface.withValues(alpha: 0.78),
+                            shape: BoxShape.circle,
+                          ),
+                          child: PopupMenuButton<String>(
+                            onSelected: onAction,
+                            itemBuilder: (ctx) =>
+                                menuBuilder?.call(ctx) ??
+                                fileMenuItems(
+                                  inTrash: isInTrash(entry.path),
+                                  labels: ctx.read<AppSettingsProvider>().labels,
+                                ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(10, 6, 10, 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        entry.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          fontWeight: FontWeight.w600,
+                          color: selected ? cs.onPrimaryContainer : cs.onSurface,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        formatSize(entry.size),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          fontSize: 11.5,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
 
     return GestureDetector(
       onSecondaryTapUp: onSecondaryTapUp,
