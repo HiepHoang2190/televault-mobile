@@ -124,6 +124,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     _tvencKeyService = TvencKeyService(
       storage: AppSecureStorage(),
       accountKeyScope: '${session.primaryVaultChatId ?? 0}',
+      defaultPolicy: TvencAutoLockPolicy.after5Min,
     );
     unawaited(_offlineService.refresh());
 
@@ -181,7 +182,12 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      unawaited(_tvencKeyService.onAppResumed());
       unawaited(context.read<AppUpdateProvider?>()?.maybeCheckUpdateAfterResume());
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      unawaited(_tvencKeyService.onAppBackgrounded());
     }
   }
 

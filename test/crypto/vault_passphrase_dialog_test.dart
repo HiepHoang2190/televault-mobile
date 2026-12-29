@@ -105,7 +105,11 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text(vi['tvenc_unlock_title']!), findsOneWidget);
-      expect(find.text(vi['tvenc_remember_keychain']!), findsOneWidget);
+      expect(find.text(vi['tvenc_autolock_label']!), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('tvenc-unlock-autolock-dropdown')),
+        findsOneWidget,
+      );
       final checkbox = tester.widget<Checkbox>(find.byType(Checkbox));
       expect(checkbox.value, isTrue);
 

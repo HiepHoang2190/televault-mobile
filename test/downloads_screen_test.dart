@@ -284,4 +284,41 @@ void main() {
       expect(find.textContaining('2 tệp'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'renders without RenderFlex overflow at 360x800 (1.0x) and 320x640 (1.2x)',
+    (tester) async {
+      await tester.runAsync(seedSampleLibrary);
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      for (final scenario in const [
+        (width: 360.0, height: 800.0, scale: 1.0),
+        (width: 320.0, height: 640.0, scale: 1.2),
+      ]) {
+        tester.view.physicalSize = Size(scenario.width, scenario.height);
+        tester.view.devicePixelRatio = 1.0;
+
+        await tester.pumpWidget(
+          MediaQuery(
+            data: MediaQueryData(
+              size: Size(scenario.width, scenario.height),
+              textScaler: TextScaler.linear(scenario.scale),
+            ),
+            child: buildHarness(onOpenItem: (_) {}),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          tester.takeException(),
+          isNull,
+          reason:
+              'Unexpected layout exception at ${scenario.width}x${scenario.height} (${scenario.scale}x)',
+        );
+      }
+    },
+  );
 }

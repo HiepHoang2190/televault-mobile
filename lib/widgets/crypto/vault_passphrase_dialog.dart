@@ -25,7 +25,7 @@ Future<bool> ensureVaultPassphraseConfigured(
   required TvencKeyService keyService,
   required int primaryChatId,
 }) async {
-  if (await keyService.hasSavedPassphrase()) {
+  if (await keyService.isUnlocked()) {
     return true;
   }
   if (!context.mounted) return false;
@@ -35,6 +35,20 @@ Future<bool> ensureVaultPassphraseConfigured(
     primaryChatId: primaryChatId,
     isUpdate: false,
   );
+}
+
+String tvencAutoLockPolicyLabel(
+  TvencAutoLockPolicy policy,
+  Map<String, String> labels,
+) {
+  return switch (policy) {
+    TvencAutoLockPolicy.immediate => labels['tvenc_autolock_immediate']!,
+    TvencAutoLockPolicy.after1Min => labels['tvenc_autolock_1m']!,
+    TvencAutoLockPolicy.after5Min => labels['tvenc_autolock_5m']!,
+    TvencAutoLockPolicy.after15Min => labels['tvenc_autolock_15m']!,
+    TvencAutoLockPolicy.after30Min => labels['tvenc_autolock_30m']!,
+    TvencAutoLockPolicy.never => labels['tvenc_autolock_never']!,
+  };
 }
 
 /// Shows the compact dialog to enter or update the `TVENC1` vault passphrase.
@@ -444,8 +458,20 @@ class _UnlockPassphraseDialogState extends State<_UnlockPassphraseDialog> {
   final _passphraseController = TextEditingController();
   bool _obscure = true;
   bool _rememberInKeychain = true;
+  TvencAutoLockPolicy _selectedPolicy = TvencAutoLockPolicy.after5Min;
   bool _unlocking = false;
   String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _selectedPolicy = widget.keyService.defaultPolicy;
+    widget.keyService.getAutoLockPolicy().then((policy) {
+      if (mounted) {
+        setState(() => _selectedPolicy = policy);
+      }
+    });
+  }
 
   @override
   void dispose() {
@@ -472,6 +498,7 @@ class _UnlockPassphraseDialogState extends State<_UnlockPassphraseDialog> {
         widget.header,
         pass,
         rememberInKeychain: _rememberInKeychain,
+        policyOverride: _rememberInKeychain ? _selectedPolicy : null,
       );
       if (!mounted) return;
       Navigator.of(context).pop(key);
@@ -494,6 +521,7 @@ class _UnlockPassphraseDialogState extends State<_UnlockPassphraseDialog> {
   Widget build(BuildContext context) {
     final labels = _readLabels(context);
     final theme = Theme.of(context);
+    final cs = theme.colorScheme;
 
     return _TvencDialogShell(
       icon: Icons.lock_open_rounded,
@@ -543,7 +571,7 @@ class _UnlockPassphraseDialogState extends State<_UnlockPassphraseDialog> {
                 ),
                 Expanded(
                   child: Text(
-                    labels['tvenc_remember_keychain']!,
+                    labels['tvenc_autolock_label']!,
                     style: theme.textTheme.bodySmall?.copyWith(
                       fontWeight: FontWeight.w500,
                     ),
@@ -552,6 +580,57 @@ class _UnlockPassphraseDialogState extends State<_UnlockPassphraseDialog> {
               ],
             ),
           ),
+          if (_rememberInKeychain) ...[
+            const SizedBox(height: 4),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              decoration: BoxDecoration(
+                color: cs.surfaceContainerLow,
+                borderRadius: BorderRadius.circular(AppUiTokens.controlRadius),
+                border: Border.all(
+                  color: cs.outlineVariant.withValues(alpha: 0.55),
+                ),
+              ),
+              child: DropdownButtonHideUnderline(
+                child: DropdownButton<TvencAutoLockPolicy>(
+                  key: const ValueKey('tvenc-unlock-autolock-dropdown'),
+                  value: _selectedPolicy,
+                  isExpanded: true,
+                  borderRadius: BorderRadius.circular(12),
+                  items: [
+                    for (final p in TvencAutoLockPolicy.values)
+                      DropdownMenuItem(
+                        value: p,
+                        child: Text(
+                          tvencAutoLockPolicyLabel(p, labels),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                  ],
+                  onChanged: _unlocking
+                      ? null
+                      : (next) {
+                          if (next != null) {
+                            setState(() => _selectedPolicy = next);
+                          }
+                        },
+                ),
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              _selectedPolicy.persistsInKeychain
+                  ? labels['tvenc_autolock_hint_keychain']!
+                  : labels['tvenc_autolock_hint_ram']!,
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+          ],
           const SizedBox(height: 10),
           _ZeroKnowledgeWarningBox(
             message: labels['tvenc_zero_knowledge_warning']!,

@@ -30,14 +30,51 @@ class TvencDerivedFileKey {
   final Uint8List verificationTag;
 }
 
+/// Controls how long a `TVENC1` unlock session remains active.
+///
+/// Timed policies ([immediate], [after1Min], [after5Min], [after15Min],
+/// [after30Min]) keep the passphrase and master secrets strictly in RAM so
+/// killing the app immediately locks access. Only [never] persists secrets
+/// in [AppSecureStorage] (Keychain / EncryptedSharedPreferences).
+enum TvencAutoLockPolicy {
+  immediate('immediate', Duration.zero),
+  after1Min('after_1m', Duration(minutes: 1)),
+  after5Min('after_5m', Duration(minutes: 5)),
+  after15Min('after_15m', Duration(minutes: 15)),
+  after30Min('after_30m', Duration(minutes: 30)),
+  never('never', null);
+
+  const TvencAutoLockPolicy(this.storageKey, this.timeoutDuration);
+
+  final String storageKey;
+  final Duration? timeoutDuration;
+
+  /// Whether unlocked secrets may be persisted in Keychain/SecureStorage.
+  bool get persistsInKeychain => this == TvencAutoLockPolicy.never;
+
+  static TvencAutoLockPolicy fromStorageKey(
+    String? raw, {
+    TvencAutoLockPolicy fallback = TvencAutoLockPolicy.never,
+  }) {
+    if (raw == null || raw.isEmpty) return fallback;
+    for (final value in TvencAutoLockPolicy.values) {
+      if (value.storageKey == raw) return value;
+    }
+    return fallback;
+  }
+}
+
 /// Manages `TVENC1` vault passphrases, PBKDF2 master secrets, and HKDF file keys.
 class TvencKeyService {
   TvencKeyService({
     required AppSecureStorage storage,
     required String accountKeyScope,
     this.pbkdf2Iterations = defaultPbkdf2Iterations,
+    this.defaultPolicy = TvencAutoLockPolicy.never,
+    DateTime Function()? clock,
   })  : _storage = storage,
-        _accountKeyScope = accountKeyScope {
+        _accountKeyScope = accountKeyScope,
+        _clock = clock ?? _defaultUtcClock {
     if (pbkdf2Iterations < 1) {
       throw ArgumentError.value(
         pbkdf2Iterations,
@@ -50,17 +87,83 @@ class TvencKeyService {
   static const int defaultPbkdf2Iterations = 600000;
   static const String _scopePrefix = 'TeleVault-TVENC1-Scope:';
 
+  static DateTime _defaultUtcClock() => DateTime.now().toUtc();
+
   final AppSecureStorage _storage;
   final String _accountKeyScope;
   final int pbkdf2Iterations;
+  final TvencAutoLockPolicy defaultPolicy;
+  final DateTime Function() _clock;
 
   final Map<int, Uint8List> _masterSecretCache = <int, Uint8List>{};
+  String? _ramPassphrase;
+  DateTime? _backgroundedAt;
+  TvencAutoLockPolicy? _cachedPolicy;
   int _lockEpoch = 0;
+  int _lifecycleEpoch = 0;
 
   String get _passphraseKey => 'tvenc_passphrase_v1_$_accountKeyScope';
   String get _masterChatIndexKey => 'tvenc_master_chats_v1_$_accountKeyScope';
+  String get _autoLockPolicyKey => 'tvenc_autolock_policy_v1_$_accountKeyScope';
   String _masterSecretKey(int chatId) =>
       'tvenc_master_v1_${_accountKeyScope}_$chatId';
+
+  /// Reads the saved auto-lock policy, falling back to [defaultPolicy].
+  Future<TvencAutoLockPolicy> getAutoLockPolicy() async {
+    final cached = _cachedPolicy;
+    if (cached != null) return cached;
+    final raw = await _storage.read(_autoLockPolicyKey);
+    final policy = TvencAutoLockPolicy.fromStorageKey(
+      raw,
+      fallback: defaultPolicy,
+    );
+    _cachedPolicy = policy;
+    return policy;
+  }
+
+  /// Persists [policy] and reconciles Keychain vs RAM-only secret storage.
+  ///
+  /// - Switching from [TvencAutoLockPolicy.never] to a timed policy immediately
+  ///   purges persisted Keychain secrets while keeping the active RAM session.
+  /// - Switching from a timed policy to [TvencAutoLockPolicy.never] while an
+  ///   in-memory passphrase is active persists it to secure storage.
+  Future<void> setAutoLockPolicy(TvencAutoLockPolicy policy) async {
+    final epoch = _lockEpoch;
+    _cachedPolicy = policy;
+    await _storage.write(_autoLockPolicyKey, policy.storageKey);
+
+    if (!policy.persistsInKeychain) {
+      // Preserve active RAM session if currently unlocked from Keychain.
+      if (_ramPassphrase == null) {
+        final existing = await _readSavedPassphrase();
+        if (_lockEpoch == epoch && existing != null && existing.isNotEmpty) {
+          _ramPassphrase = existing;
+        }
+      }
+      await _deletePersistedSecrets();
+      return;
+    }
+
+    // policy == never: persist active RAM session if unlocked.
+    final ramPass = _ramPassphrase;
+    if (_lockEpoch == epoch && ramPass != null && ramPass.isNotEmpty) {
+      final firstEntry = _masterSecretCache.entries.firstOrNull;
+      if (firstEntry != null) {
+        await _replacePersistedPassphrase(
+          passphrase: ramPass,
+          chatId: firstEntry.key,
+          masterSecret: Uint8List.fromList(firstEntry.value),
+          epoch: epoch,
+        );
+      } else {
+        await _storage.write(_passphraseKey, _encodePassphrase(ramPass));
+        if (_lockEpoch != epoch) {
+          await _storage.delete(_passphraseKey);
+        }
+      }
+    }
+    _backgroundedAt = null;
+  }
 
   /// Returns whether a vault passphrase is saved in secure storage for this account.
   Future<bool> hasSavedPassphrase() async {
@@ -68,7 +171,73 @@ class TvencKeyService {
     return saved != null && saved.isNotEmpty;
   }
 
-  /// Persists [passphrase] and caches its derived master secret for [primaryChatId].
+  /// Returns whether encrypted videos can currently be unlocked without prompting.
+  Future<bool> isUnlocked() async {
+    await _enforceBackgroundTimeoutIfNeeded();
+    if (_ramPassphrase != null && _ramPassphrase!.isNotEmpty) return true;
+    if (_masterSecretCache.isNotEmpty) return true;
+    return hasSavedPassphrase();
+  }
+
+  /// Clears the in-memory unlock session without touching saved policy or Keychain.
+  void lockSession() {
+    _lockEpoch++;
+    _ramPassphrase = null;
+    _backgroundedAt = null;
+    _clearRamCache();
+  }
+
+  /// Handles app moving to background (`paused` / `hidden` / `detached`).
+  Future<void> onAppBackgrounded() async {
+    final lcEpoch = ++_lifecycleEpoch;
+    final policy = await getAutoLockPolicy();
+    if (_lifecycleEpoch != lcEpoch) return;
+    final timeout = policy.timeoutDuration;
+    if (timeout == null) return;
+    if (timeout == Duration.zero) {
+      lockSession();
+      return;
+    }
+    _backgroundedAt ??= _clock();
+  }
+
+  /// Handles app returning to foreground (`resumed`).
+  ///
+  /// Returns `true` if the session was locked due to timeout expiration.
+  Future<bool> onAppResumed() async {
+    _lifecycleEpoch++;
+    final bgAt = _backgroundedAt;
+    _backgroundedAt = null;
+    if (bgAt == null) return false;
+
+    final policy = await getAutoLockPolicy();
+    final timeout = policy.timeoutDuration;
+    if (timeout == null) return false;
+
+    final elapsed = _clock().difference(bgAt);
+    if (elapsed >= timeout) {
+      lockSession();
+      return true;
+    }
+    return false;
+  }
+
+  Future<void> _enforceBackgroundTimeoutIfNeeded() async {
+    final bgAt = _backgroundedAt;
+    if (bgAt == null) return;
+    final policy = await getAutoLockPolicy();
+    final timeout = policy.timeoutDuration;
+    if (timeout == null) {
+      _backgroundedAt = null;
+      return;
+    }
+    if (_clock().difference(bgAt) >= timeout) {
+      lockSession();
+    }
+  }
+
+  /// Persists [passphrase] (in Keychain only when policy is [TvencAutoLockPolicy.never],
+  /// otherwise RAM-only) and caches its derived master secret for [primaryChatId].
   Future<void> savePassphrase(
     String passphrase, {
     required int primaryChatId,
@@ -78,12 +247,18 @@ class TvencKeyService {
     }
 
     final epoch = _lockEpoch;
+    final policy = await getAutoLockPolicy();
     final masterSecret = await deriveMasterSecret(
       passphrase,
       originChatId: primaryChatId,
     );
     if (_lockEpoch != epoch) {
       _zeroBytes(masterSecret);
+      return;
+    }
+    if (!policy.persistsInKeychain) {
+      _storeRamSession(passphrase, primaryChatId, masterSecret);
+      await _deletePersistedSecrets();
       return;
     }
     await _replacePersistedPassphrase(
@@ -95,13 +270,19 @@ class TvencKeyService {
   }
 
   /// Deletes the saved passphrase and all cached master secrets from storage and RAM.
+  ///
+  /// Preserves the user's configured [TvencAutoLockPolicy].
   Future<void> lockDevice() async {
     _lockEpoch++;
+    _ramPassphrase = null;
+    _backgroundedAt = null;
+    _clearRamCache();
+    await _deletePersistedSecrets();
+  }
+
+  Future<void> _deletePersistedSecrets() async {
     final chatIds = await _readTrackedChatIds();
     chatIds.addAll(_masterSecretCache.keys);
-
-    _clearRamCache();
-
     for (final chatId in chatIds) {
       await _storage.delete(_masterSecretKey(chatId));
     }
@@ -149,11 +330,26 @@ class TvencKeyService {
   /// Callers should zeroize the returned buffer when done. Returns `null` if no
   /// cached master secret or saved passphrase is available for this device.
   Future<Uint8List?> tryResolveMasterSecretForChat(int originChatId) async {
+    await _enforceBackgroundTimeoutIfNeeded();
     final epoch = _lockEpoch;
 
     final ramMaster = _masterSecretCache[originChatId];
     if (ramMaster != null) {
       return Uint8List.fromList(ramMaster);
+    }
+
+    final ramPassphrase = _ramPassphrase;
+    if (ramPassphrase != null && ramPassphrase.isNotEmpty) {
+      final derivedMaster = await deriveMasterSecret(
+        ramPassphrase,
+        originChatId: originChatId,
+      );
+      if (_lockEpoch != epoch) {
+        _zeroBytes(derivedMaster);
+        return null;
+      }
+      _storeRamMaster(originChatId, derivedMaster);
+      return Uint8List.fromList(derivedMaster);
     }
 
     final storedMasterB64 = await _storage.read(_masterSecretKey(originChatId));
@@ -196,6 +392,7 @@ class TvencKeyService {
   Future<TvencDerivedFileKey?> tryResolveFileKeyForHeader(
     TvencHeader header,
   ) async {
+    await _enforceBackgroundTimeoutIfNeeded();
     final epoch = _lockEpoch;
 
     final ramMaster = _masterSecretCache[header.originChatId];
@@ -211,6 +408,36 @@ class TvencKeyService {
       )) {
         return derived;
       }
+      _zeroBytes(derived.aesKeyBytes);
+    }
+
+    final ramPassphrase = _ramPassphrase;
+    if (ramPassphrase != null && ramPassphrase.isNotEmpty) {
+      final derivedMaster = await deriveMasterSecret(
+        ramPassphrase,
+        originChatId: header.originChatId,
+      );
+      if (_lockEpoch != epoch) {
+        _zeroBytes(derivedMaster);
+        return null;
+      }
+      final derived = await deriveFileKeyFromMaster(
+        derivedMaster,
+        header.fileSalt,
+      );
+      if (_lockEpoch != epoch) {
+        _zeroBytes(derivedMaster);
+        _zeroBytes(derived.aesKeyBytes);
+        return null;
+      }
+      if (_constantTimeEquals(
+        derived.verificationTag,
+        header.keyVerificationTag,
+      )) {
+        _storeRamMaster(header.originChatId, derivedMaster);
+        return derived;
+      }
+      _zeroBytes(derivedMaster);
       _zeroBytes(derived.aesKeyBytes);
     }
 
@@ -302,6 +529,7 @@ class TvencKeyService {
     TvencHeader header,
     String passphrase, {
     required bool rememberInKeychain,
+    TvencAutoLockPolicy? policyOverride,
   }) async {
     final epoch = _lockEpoch;
     final masterSecret = await deriveMasterSecret(
@@ -323,12 +551,28 @@ class TvencKeyService {
     }
 
     if (rememberInKeychain && _lockEpoch == epoch) {
-      await _replacePersistedPassphrase(
-        passphrase: passphrase,
-        chatId: header.originChatId,
-        masterSecret: masterSecret,
-        epoch: epoch,
-      );
+      final policy = policyOverride ?? await getAutoLockPolicy();
+      if (_lockEpoch != epoch) {
+        _zeroBytes(masterSecret);
+      } else {
+        if (policyOverride != null) {
+          _cachedPolicy = policyOverride;
+          await _storage.write(_autoLockPolicyKey, policyOverride.storageKey);
+        }
+        if (_lockEpoch != epoch) {
+          _zeroBytes(masterSecret);
+        } else if (!policy.persistsInKeychain) {
+          _storeRamSession(passphrase, header.originChatId, masterSecret);
+          await _deletePersistedSecrets();
+        } else {
+          await _replacePersistedPassphrase(
+            passphrase: passphrase,
+            chatId: header.originChatId,
+            masterSecret: masterSecret,
+            epoch: epoch,
+          );
+        }
+      }
     } else {
       _zeroBytes(masterSecret);
     }
@@ -418,6 +662,19 @@ class TvencKeyService {
       await _storage.delete(_masterSecretKey(chatId));
       await _storage.delete(_masterChatIndexKey);
     }
+  }
+
+  void _storeRamSession(
+    String passphrase,
+    int chatId,
+    Uint8List masterSecret,
+  ) {
+    if (_ramPassphrase != null && _ramPassphrase != passphrase) {
+      _clearRamCache();
+    }
+    _ramPassphrase = passphrase;
+    _backgroundedAt = null;
+    _storeRamMaster(chatId, masterSecret);
   }
 
   void _storeRamMaster(int chatId, Uint8List masterSecret) {

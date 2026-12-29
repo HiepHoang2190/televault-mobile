@@ -1,17 +1,22 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:provider/provider.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../../models/reading_progress.dart';
 import '../../models/vault_entry.dart';
+import '../../models/video_player_preferences.dart';
 import '../../providers/app_settings_provider.dart';
 import '../../services/index_db.dart';
 import '../../utils/file_viewer_kind.dart';
+import '../../widgets/readers/pro_video_controls_overlay.dart';
 
-/// Resumable in-app video player wrapping `media_kit`.
+/// Resumable in-app pro cinema video player wrapping `media_kit`.
 ///
 /// Accepts either a local `'file://...'` URI or a loopback HTTP stream URI
 /// (e.g. `'http://127.0.0.1:<port>/...'`).
@@ -43,50 +48,155 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
 
   Player? _player;
   VideoController? _controller;
-  StreamSubscription<Duration>? _durationSub;
-  StreamSubscription<String>? _errorSub;
+  final List<StreamSubscription<dynamic>> _subs = <StreamSubscription<dynamic>>[];
   Timer? _saveTimer;
 
   int _savedPositionMs = 0;
   bool _didResumeSeek = false;
+  bool _isLandscapeLocked = false;
   String? _error;
+
+  VideoPlayerPreferences _prefs = const VideoPlayerPreferences();
+  ProVideoPlaybackState _playbackState = const ProVideoPlaybackState(
+    playing: false,
+    buffering: true,
+    position: Duration.zero,
+    duration: Duration.zero,
+    buffered: Duration.zero,
+    volume: 100.0,
+    speed: 1.0,
+  );
+
+  bool get _isMobilePlatform => Platform.isAndroid || Platform.isIOS;
 
   @override
   void initState() {
     super.initState();
+    if (_isMobilePlatform) {
+      unawaited(
+        SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky),
+      );
+    }
     _initPlayer();
   }
 
+  Future<void> _setWakelock(bool enable) async {
+    try {
+      if (enable) {
+        await WakelockPlus.enable();
+      } else {
+        await WakelockPlus.disable();
+      }
+    } catch (_) {}
+  }
+
+  void _syncPlaybackState(Player player) {
+    if (!mounted) return;
+    final audioTracks = player.state.tracks.audio
+        .where((t) => t.id != 'auto' && t.id != 'no')
+        .map(
+          (t) => ProVideoTrackOption(
+            id: t.id,
+            label: _trackLabel(t.title, t.language, t.id),
+          ),
+        )
+        .toList();
+    final subtitleTracks = player.state.tracks.subtitle
+        .where((t) => t.id != 'auto' && t.id != 'no')
+        .map(
+          (t) => ProVideoTrackOption(
+            id: t.id,
+            label: _trackLabel(t.title, t.language, t.id),
+          ),
+        )
+        .toList();
+    final activeSubId = player.state.track.subtitle.id;
+    setState(() {
+      _playbackState = ProVideoPlaybackState(
+        playing: player.state.playing,
+        buffering: player.state.buffering,
+        position: player.state.position,
+        duration: player.state.duration,
+        buffered: player.state.buffer,
+        volume: player.state.volume,
+        speed: player.state.rate,
+        audioTracks: audioTracks,
+        activeAudioId: player.state.track.audio.id,
+        subtitleTracks: subtitleTracks,
+        activeSubtitleId:
+            (activeSubId == 'no' || activeSubId == 'auto') ? null : activeSubId,
+      );
+    });
+  }
+
+  String _trackLabel(String? title, String? language, String id) {
+    final parts = <String>[
+      if (title != null && title.trim().isNotEmpty) title.trim(),
+      if (language != null && language.trim().isNotEmpty)
+        language.trim().toUpperCase(),
+    ];
+    return parts.isEmpty ? 'Track $id' : parts.join(' · ');
+  }
+
   Future<void> _initPlayer() async {
+    Player? localPlayer;
     try {
       final saved = await widget.progressDb.getReadingProgress(
         widget.chatId,
         widget.entry.messageId,
       );
+      final savedPrefs = await widget.progressDb.getVideoPlayerPreferences();
       if (!mounted) return;
       _savedPositionMs = saved?.positionInt ?? 0;
+      _prefs = savedPrefs;
 
       MediaKit.ensureInitialized();
       final player = Player();
+      localPlayer = player;
       final controller = VideoController(player);
 
-      _durationSub = player.stream.duration.listen((duration) {
-        if (_didResumeSeek || duration <= Duration.zero) return;
-        _didResumeSeek = true;
-        if (_savedPositionMs > 0 &&
-            _savedPositionMs < duration.inMilliseconds - _resumeEndMarginMs) {
-          unawaited(player.seek(Duration(milliseconds: _savedPositionMs)));
-        }
-      });
-
-      _errorSub = player.stream.error.listen((message) {
-        if (!mounted || message.isEmpty) return;
-        setState(() {
-          _error = message;
-        });
-      });
+      _subs
+        ..add(
+          player.stream.duration.listen((duration) {
+            if (!_didResumeSeek && duration > Duration.zero) {
+              _didResumeSeek = true;
+              if (_savedPositionMs > 0 &&
+                  _savedPositionMs <
+                      duration.inMilliseconds - _resumeEndMarginMs) {
+                unawaited(
+                  player.seek(Duration(milliseconds: _savedPositionMs)),
+                );
+              }
+            }
+            _syncPlaybackState(player);
+          }),
+        )
+        ..add(
+          player.stream.playing.listen((playing) {
+            unawaited(_setWakelock(playing));
+            _syncPlaybackState(player);
+          }),
+        )
+        ..add(player.stream.buffering.listen((_) => _syncPlaybackState(player)))
+        ..add(player.stream.position.listen((_) => _syncPlaybackState(player)))
+        ..add(player.stream.buffer.listen((_) => _syncPlaybackState(player)))
+        ..add(player.stream.volume.listen((_) => _syncPlaybackState(player)))
+        ..add(player.stream.rate.listen((_) => _syncPlaybackState(player)))
+        ..add(player.stream.tracks.listen((_) => _syncPlaybackState(player)))
+        ..add(player.stream.track.listen((_) => _syncPlaybackState(player)))
+        ..add(
+          player.stream.error.listen((message) {
+            if (!mounted || message.isEmpty) return;
+            setState(() {
+              _error = message;
+            });
+          }),
+        );
 
       await player.open(Media(widget.mediaUri));
+      if ((_prefs.playbackSpeed - 1.0).abs() > 0.01) {
+        unawaited(player.setRate(_prefs.playbackSpeed));
+      }
 
       _saveTimer = Timer.periodic(_saveInterval, (_) {
         unawaited(_persistProgress());
@@ -101,7 +211,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
         _player = player;
         _controller = controller;
       });
+      _syncPlaybackState(player);
     } catch (e) {
+      if (localPlayer != null && _player == null) {
+        unawaited(localPlayer.dispose());
+      }
       if (!mounted) return;
       setState(() {
         _error = '$e';
@@ -126,11 +240,41 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     await widget.progressDb.upsertReadingProgress(progress);
   }
 
+  void _updatePreferences(VideoPlayerPreferences next) {
+    setState(() => _prefs = next);
+    unawaited(widget.progressDb.setVideoPlayerPreferences(next));
+  }
+
+  void _toggleOrientation() {
+    if (!_isMobilePlatform) return;
+    _isLandscapeLocked = !_isLandscapeLocked;
+    if (_isLandscapeLocked) {
+      unawaited(
+        SystemChrome.setPreferredOrientations(const [
+          DeviceOrientation.landscapeLeft,
+          DeviceOrientation.landscapeRight,
+        ]),
+      );
+    } else {
+      unawaited(
+        SystemChrome.setPreferredOrientations(const [
+          DeviceOrientation.portraitUp,
+        ]),
+      );
+    }
+  }
+
   @override
   void dispose() {
     _saveTimer?.cancel();
-    unawaited(_durationSub?.cancel());
-    unawaited(_errorSub?.cancel());
+    for (final sub in _subs) {
+      unawaited(sub.cancel());
+    }
+    unawaited(_setWakelock(false));
+    if (_isMobilePlatform) {
+      unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
+      unawaited(SystemChrome.setPreferredOrientations(const []));
+    }
     final player = _player;
     final onDisposeAsync = widget.onDisposeAsync;
     if (player != null) {
@@ -166,7 +310,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   Widget build(BuildContext context) {
     final settings = context.watch<AppSettingsProvider>();
     final theme = Theme.of(context);
-    final title = widget.displayTitle ?? widget.entry.name;
+    final title = widget.displayTitle ?? widget.entry.displayName;
 
     if (_error != null) {
       return Scaffold(
@@ -207,12 +351,56 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     }
 
     final controller = _controller;
+    final player = _player;
     return Scaffold(
-      appBar: AppBar(title: Text(title)),
       backgroundColor: Colors.black,
-      body: controller == null
-          ? const Center(child: CircularProgressIndicator())
-          : Center(child: Video(controller: controller)),
+      body: controller == null || player == null
+          ? const Center(
+              child: CircularProgressIndicator(color: Colors.white),
+            )
+          : Stack(
+              fit: StackFit.expand,
+              children: [
+                Video(
+                  controller: controller,
+                  controls: NoVideoControls,
+                  fit: _prefs.fitMode.boxFit,
+                ),
+                ProVideoControlsOverlay(
+                  title: title,
+                  isEncrypted: widget.entry.isEncrypted,
+                  state: _playbackState,
+                  preferences: _prefs,
+                  onBack: () => Navigator.of(context).maybePop(),
+                  onTogglePlay: () => unawaited(player.playOrPause()),
+                  onSeek: (target) => unawaited(player.seek(target)),
+                  onVolumeChange: (vol) => unawaited(player.setVolume(vol)),
+                  onSpeedChange: (speed) => unawaited(player.setRate(speed)),
+                  onPreferencesChanged: _updatePreferences,
+                  onSelectAudioTrack: (id) {
+                    final match = player.state.tracks.audio
+                        .where((t) => t.id == id)
+                        .firstOrNull;
+                    if (match != null) {
+                      unawaited(player.setAudioTrack(match));
+                    }
+                  },
+                  onSelectSubtitleTrack: (id) {
+                    if (id == null) {
+                      unawaited(player.setSubtitleTrack(SubtitleTrack.no()));
+                      return;
+                    }
+                    final match = player.state.tracks.subtitle
+                        .where((t) => t.id == id)
+                        .firstOrNull;
+                    if (match != null) {
+                      unawaited(player.setSubtitleTrack(match));
+                    }
+                  },
+                  onToggleOrientation: _toggleOrientation,
+                ),
+              ],
+            ),
     );
   }
 }

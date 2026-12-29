@@ -6,6 +6,7 @@ import '../models/caption_codec.dart';
 import '../models/offline_file_record.dart';
 import '../models/pending_transfer.dart';
 import '../models/reading_progress.dart';
+import '../models/video_player_preferences.dart';
 import '../models/vault_entry.dart';
 import 'transfer_service.dart';
 import '../settings/app_settings.dart';
@@ -1161,5 +1162,37 @@ class IndexDb {
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
     });
+  }
+
+  /// Returns the persisted pro video player preferences.
+  Future<VideoPlayerPreferences> getVideoPlayerPreferences() async {
+    final rows = await _db.query(
+      'kv',
+      where: 'key = ?',
+      whereArgs: ['video_player_prefs_v1'],
+      limit: 1,
+    );
+    if (rows.isEmpty) return const VideoPlayerPreferences();
+    try {
+      final decoded = jsonDecode(rows.first['value'] as String);
+      if (decoded is Map<String, dynamic>) {
+        return VideoPlayerPreferences.fromJson(decoded);
+      }
+    } on FormatException {
+      // Fall back to defaults on corrupted JSON.
+    }
+    return const VideoPlayerPreferences();
+  }
+
+  /// Persists pro video player preferences into `kv`.
+  Future<void> setVideoPlayerPreferences(VideoPlayerPreferences prefs) async {
+    await _db.insert(
+      'kv',
+      {
+        'key': 'video_player_prefs_v1',
+        'value': jsonEncode(prefs.toJson()),
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
   }
 }

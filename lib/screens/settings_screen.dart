@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -43,6 +44,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _paletteExpanded = false;
   bool _tabsExpanded = false;
   bool? _tvencUnlocked;
+  TvencAutoLockPolicy _tvencPolicy = TvencAutoLockPolicy.after5Min;
 
   TvencKeyService? _resolveKeyService() {
     if (widget.keyService != null) return widget.keyService;
@@ -56,9 +58,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _loadTvencStatus() async {
     final ks = _resolveKeyService();
     if (ks == null) return;
-    final hasPass = await ks.hasSavedPassphrase();
+    final unlocked = await ks.isUnlocked();
+    final policy = await ks.getAutoLockPolicy();
     if (mounted) {
-      setState(() => _tvencUnlocked = hasPass);
+      setState(() {
+        _tvencUnlocked = unlocked;
+        _tvencPolicy = policy;
+      });
+    }
+  }
+
+  Future<void> _changeTvencPolicy(
+    TvencKeyService keyService,
+    TvencAutoLockPolicy next,
+  ) async {
+    await keyService.setAutoLockPolicy(next);
+    final unlocked = await keyService.isUnlocked();
+    if (mounted) {
+      setState(() {
+        _tvencPolicy = next;
+        _tvencUnlocked = unlocked;
+      });
     }
   }
 
@@ -1076,7 +1096,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 Expanded(
                                   child: Text(
                                     tvencUnlocked
-                                        ? s['tvenc_settings_status_unlocked']!
+                                        ? settings.t(
+                                            'tvenc_settings_status_unlocked',
+                                            {
+                                              'policy': tvencAutoLockPolicyLabel(
+                                                _tvencPolicy,
+                                                s,
+                                              ),
+                                            },
+                                          )
                                         : s['tvenc_settings_status_locked']!,
                                     style: theme.textTheme.bodyMedium?.copyWith(
                                       fontWeight: FontWeight.w500,
@@ -1096,6 +1124,70 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                       : cs.onSurfaceVariant,
                                 ),
                               ],
+                            ),
+                            const SizedBox(height: 12),
+                            Text(
+                              s['tvenc_autolock_label']!,
+                              style: theme.textTheme.labelMedium?.copyWith(
+                                color: cs.onSurfaceVariant,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                              ),
+                              decoration: BoxDecoration(
+                                color: cs.surfaceContainerLow,
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: cs.outlineVariant.withValues(
+                                    alpha: 0.55,
+                                  ),
+                                ),
+                              ),
+                              child: DropdownButtonHideUnderline(
+                                child: DropdownButton<TvencAutoLockPolicy>(
+                                  key: const ValueKey(
+                                    'settings_tvenc_autolock_dropdown',
+                                  ),
+                                  value: _tvencPolicy,
+                                  isExpanded: true,
+                                  borderRadius: BorderRadius.circular(12),
+                                  items: [
+                                    for (final p in TvencAutoLockPolicy.values)
+                                      DropdownMenuItem(
+                                        value: p,
+                                        child: Text(
+                                          tvencAutoLockPolicyLabel(p, s),
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: theme.textTheme.bodySmall
+                                              ?.copyWith(
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                        ),
+                                      ),
+                                  ],
+                                  onChanged: (next) {
+                                    if (next != null) {
+                                      unawaited(
+                                        _changeTvencPolicy(keyService, next),
+                                      );
+                                    }
+                                  },
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              _tvencPolicy.persistsInKeychain
+                                  ? s['tvenc_autolock_hint_keychain']!
+                                  : s['tvenc_autolock_hint_ram']!,
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: cs.onSurfaceVariant,
+                              ),
                             ),
                             const SizedBox(height: 12),
                             Wrap(

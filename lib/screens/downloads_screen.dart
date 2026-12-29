@@ -158,87 +158,114 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
             ),
             child: Padding(
               padding: const EdgeInsets.all(14),
-              child: Row(
-                children: [
-                  const AppIconBadge(
-                    icon: Icons.offline_pin_rounded,
-                    size: 40,
-                    iconSize: 20,
-                    radius: 12,
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final compactSummary = constraints.maxWidth < 420;
+                  final exemptBadge = Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 3,
+                    ),
+                    decoration: BoxDecoration(
+                      color: AppUiTokens.softPrimaryFill(cs, brightness),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: AppUiTokens.softPrimaryBorder(cs, brightness),
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
                       children: [
-                        Wrap(
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          spacing: 8,
-                          runSpacing: 4,
-                          children: [
-                            Text(
-                              settings.t('downloads_summary_files', {
-                                'count': '${allItems.length}',
-                              }),
-                              style: theme.textTheme.titleSmall?.copyWith(
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                            Text(
-                              '· ${formatSize(service.totalBytes)}',
-                              style: theme.textTheme.bodyMedium?.copyWith(
-                                color: cs.onSurfaceVariant,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ],
+                        Icon(
+                          Icons.shield_outlined,
+                          size: 13,
+                          color: cs.primary,
                         ),
-                        const SizedBox(height: 6),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 3,
-                          ),
-                          decoration: BoxDecoration(
-                            color: AppUiTokens.softPrimaryFill(cs, brightness),
-                            borderRadius: BorderRadius.circular(999),
-                            border: Border.all(
-                              color: AppUiTokens.softPrimaryBorder(
-                                cs,
-                                brightness,
-                              ),
+                        const SizedBox(width: 4),
+                        Flexible(
+                          child: Text(
+                            s['downloads_exempt_badge']!,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: cs.primary,
+                              fontWeight: FontWeight.w600,
                             ),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.shield_outlined,
-                                size: 13,
-                                color: cs.primary,
-                              ),
-                              const SizedBox(width: 4),
-                              Text(
-                                s['downloads_exempt_badge']!,
-                                style: theme.textTheme.labelSmall?.copyWith(
-                                  color: cs.primary,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ],
                           ),
                         ),
                       ],
                     ),
-                  ),
-                  if (allItems.isNotEmpty)
-                    TextButton.icon(
-                      key: const ValueKey('downloads-clear-all-btn'),
-                      onPressed: () => _confirmClearAll(context, service, settings),
-                      icon: const Icon(Icons.delete_sweep_outlined, size: 18),
-                      label: Text(s['downloads_clear_all']!),
-                    ),
-                ],
+                  );
+                  final clearButton = allItems.isNotEmpty
+                      ? TextButton.icon(
+                          key: const ValueKey('downloads-clear-all-btn'),
+                          onPressed: () =>
+                              _confirmClearAll(context, service, settings),
+                          icon: const Icon(
+                            Icons.delete_sweep_outlined,
+                            size: 18,
+                          ),
+                          label: Text(s['downloads_clear_all']!),
+                        )
+                      : null;
+                  final infoColumn = Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Wrap(
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: 8,
+                        runSpacing: 4,
+                        children: [
+                          Text(
+                            settings.t('downloads_summary_files', {
+                              'count': '${allItems.length}',
+                            }),
+                            style: theme.textTheme.titleSmall?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          Text(
+                            '· ${formatSize(service.totalBytes)}',
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              color: cs.onSurfaceVariant,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      exemptBadge,
+                    ],
+                  );
+                  final topRow = Row(
+                    children: [
+                      const AppIconBadge(
+                        icon: Icons.offline_pin_rounded,
+                        size: 40,
+                        iconSize: 20,
+                        radius: 12,
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(child: infoColumn),
+                      if (!compactSummary && clearButton != null) clearButton,
+                    ],
+                  );
+                  if (!compactSummary || clearButton == null) {
+                    return topRow;
+                  }
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      topRow,
+                      const SizedBox(height: 8),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: clearButton,
+                      ),
+                    ],
+                  );
+                },
               ),
             ),
           ),
@@ -247,47 +274,45 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
         // Search input + rounded format dropdown (no horizontal scrolling chip bar)
         Padding(
           padding: EdgeInsets.fromLTRB(hPad, 4, hPad, 10),
-          child: Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  key: const ValueKey('downloads-search-field'),
-                  controller: _searchController,
-                  onChanged: (value) => setState(() => _query = value),
-                  decoration: InputDecoration(
-                    hintText: s['downloads_search_hint']!,
-                    prefixIcon: const Icon(Icons.search_rounded, size: 20),
-                    suffixIcon: _query.isNotEmpty
-                        ? IconButton(
-                            icon: const Icon(Icons.close_rounded, size: 18),
-                            onPressed: () {
-                              _searchController.clear();
-                              setState(() => _query = '');
-                            },
-                          )
-                        : null,
-                    isDense: true,
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 10,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final stackControls = constraints.maxWidth < 360;
+              final searchField = TextField(
+                key: const ValueKey('downloads-search-field'),
+                controller: _searchController,
+                onChanged: (value) => setState(() => _query = value),
+                decoration: InputDecoration(
+                  hintText: s['downloads_search_hint']!,
+                  prefixIcon: const Icon(Icons.search_rounded, size: 20),
+                  suffixIcon: _query.isNotEmpty
+                      ? IconButton(
+                          icon: const Icon(Icons.close_rounded, size: 18),
+                          onPressed: () {
+                            _searchController.clear();
+                            setState(() => _query = '');
+                          },
+                        )
+                      : null,
+                  isDense: true,
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    borderSide: BorderSide(
+                      color: cs.outlineVariant.withValues(alpha: 0.6),
                     ),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: BorderSide(
-                        color: cs.outlineVariant.withValues(alpha: 0.6),
-                      ),
-                    ),
-                    enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: BorderSide(
-                        color: cs.outlineVariant.withValues(alpha: 0.5),
-                      ),
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    borderSide: BorderSide(
+                      color: cs.outlineVariant.withValues(alpha: 0.5),
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(width: 10),
-              Container(
+              );
+              final formatDropdown = Container(
                 padding: const EdgeInsets.symmetric(horizontal: 10),
                 decoration: BoxDecoration(
                   color: cs.surfaceContainerLow,
@@ -300,6 +325,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                   child: DropdownButton<OfflineFilterCategory>(
                     key: const ValueKey('downloads-format-dropdown'),
                     value: _category,
+                    isExpanded: stackControls,
                     borderRadius: BorderRadius.circular(12),
                     icon: const Icon(Icons.keyboard_arrow_down_rounded),
                     items: [
@@ -308,6 +334,8 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                           value: cat,
                           child: Text(
                             _filterLabel(cat, s),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: theme.textTheme.bodySmall?.copyWith(
                               fontWeight: FontWeight.w600,
                             ),
@@ -319,8 +347,26 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                     },
                   ),
                 ),
-              ),
-            ],
+              );
+              if (stackControls) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    searchField,
+                    const SizedBox(height: 8),
+                    formatDropdown,
+                  ],
+                );
+              }
+              return Row(
+                children: [
+                  Expanded(child: searchField),
+                  const SizedBox(width: 10),
+                  formatDropdown,
+                ],
+              );
+            },
           ),
         ),
 
@@ -475,18 +521,25 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                                   ),
                                 ),
                                 const SizedBox(width: 10),
-                                Text(
-                                  progressText,
-                                  style: theme.textTheme.labelSmall?.copyWith(
-                                    color: cs.onSurfaceVariant,
-                                    fontWeight: FontWeight.w600,
+                                Flexible(
+                                  child: Text(
+                                    progressText,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.labelSmall?.copyWith(
+                                      color: cs.onSurfaceVariant,
+                                      fontWeight: FontWeight.w600,
+                                    ),
                                   ),
                                 ),
                               ],
                             ),
                             const SizedBox(height: 10),
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.end,
+                            Wrap(
+                              alignment: WrapAlignment.end,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              spacing: 8,
+                              runSpacing: 6,
                               children: [
                                 TextButton.icon(
                                   key: ValueKey('downloads-remove-$itemKey'),
@@ -500,7 +553,6 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                                   ),
                                   label: Text(s['downloads_action_remove']!),
                                 ),
-                                const SizedBox(width: 8),
                                 // Tier 2 Soft Primary action button
                                 OutlinedButton.icon(
                                   key: ValueKey('downloads-open-$itemKey'),
