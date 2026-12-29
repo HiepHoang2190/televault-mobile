@@ -50,4 +50,11 @@ void main() {
       throwsArgumentError,
     );
   });
+
+  test('FolderExportResult preserves cancelled count separately from failed', () {
+    const res = FolderExportResult(2, 0, '/out/Manga', cancelled: 3);
+    expect(res.saved, 2);
+    expect(res.failed, 0);
+    expect(res.cancelled, 3);
+  });
 }

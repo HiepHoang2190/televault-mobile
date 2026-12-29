@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:televault/services/transfer_service.dart';
 
@@ -173,6 +175,181 @@ void main() {
         run: (_) async { ranFresh = true; },
       ));
       expect(ranFresh, isTrue);
+      q.dispose();
+    });
+
+    test('pauseKind/resumeKind/cancelKind isolate upload and download directions', () async {
+      final q = TransferQueue(maxConcurrent: 1, baseBackoff: Duration.zero);
+      final gate = Completer<void>();
+      final order = <String>[];
+
+      final t1 = TransferTask(
+        id: 'blocker',
+        kind: TransferKind.download,
+        label: 'blocker',
+        run: (_) async {
+          order.add('blocker');
+          await gate.future;
+        },
+      );
+      final up1 = TransferTask(
+        id: 'up1',
+        kind: TransferKind.upload,
+        label: 'up1',
+        run: (_) async { order.add('up1'); },
+      );
+      final dl1 = TransferTask(
+        id: 'dl1',
+        kind: TransferKind.download,
+        label: 'dl1',
+        run: (_) async { order.add('dl1'); },
+      );
+
+      final f1 = q.add(t1);
+      final fUp = q.add(up1);
+      final fDl = q.add(dl1);
+
+      q.pauseKind(TransferKind.upload);
+      expect(q.isKindPaused(TransferKind.upload), isTrue);
+      expect(up1.status, TransferStatus.paused);
+
+      gate.complete();
+      await Future.wait([f1, fDl]);
+      expect(order, ['blocker', 'dl1']);
+      expect(up1.status, TransferStatus.paused);
+
+      q.resumeKind(TransferKind.upload);
+      await fUp;
+      expect(up1.status, TransferStatus.done);
+      expect(order, ['blocker', 'dl1', 'up1']);
+
+      // Test cancelKind on queued download only
+      final gate2 = Completer<void>();
+      final blocker2 = TransferTask(
+        id: 'b2',
+        kind: TransferKind.upload,
+        label: 'b2',
+        run: (_) => gate2.future,
+      );
+      final dlCancel = TransferTask(
+        id: 'dlC',
+        kind: TransferKind.download,
+        label: 'dlC',
+        run: (_) async { fail('should be cancelled'); },
+      );
+      final fB2 = q.add(blocker2);
+      final fDlC = q.add(dlCancel);
+      q.cancelKind(TransferKind.download);
+      await fDlC;
+      expect(dlCancel.status, TransferStatus.cancelled);
+      gate2.complete();
+      await fB2;
+      expect(blocker2.status, TransferStatus.done);
+      q.dispose();
+    });
+
+    test('FloodWait <= 60s retries cleanly; > 60s pauses direction once and sets cooldown', () async {
+      final qShort = TransferQueue(
+        maxConcurrent: 1,
+        baseBackoff: Duration.zero,
+        floodDelayOverride: (_) => Duration.zero,
+      );
+      var attempts = 0;
+      await qShort.add(TransferTask(
+        id: 'fw-short',
+        kind: TransferKind.upload,
+        label: 'fw-short',
+        run: (_) async {
+          attempts++;
+          if (attempts == 1) throw Exception('FLOOD_WAIT_5');
+        },
+      ));
+      expect(attempts, 2);
+      // After zero-duration override delay expires, cooldown clears automatically.
+      expect(qShort.floodWaitRemaining, isNull);
+      qShort.dispose();
+
+      final qLong = TransferQueue(
+        maxConcurrent: 1,
+        baseBackoff: Duration.zero,
+      );
+      final longTask = TransferTask(
+        id: 'fw-long',
+        kind: TransferKind.upload,
+        label: 'fw-long',
+        run: (_) async { throw Exception('FLOOD_WAIT_120'); },
+      );
+      await qLong.add(longTask);
+      expect(longTask.status, TransferStatus.paused);
+      expect(qLong.isKindPaused(TransferKind.upload), isTrue);
+      expect(qLong.floodWaitRemaining, isNotNull);
+      qLong.dispose();
+    });
+
+    test('startTask reuses waiting completer for paused task, cancelKind clears paused flag, removeTask marks paused cancelled', () async {
+      final q = TransferQueue(maxConcurrent: 1, baseBackoff: Duration.zero);
+      final gate = Completer<void>();
+      final blocker = TransferTask(
+        id: 'blk',
+        kind: TransferKind.download,
+        label: 'blk',
+        run: (_) => gate.future,
+      );
+      final pausedUp = TransferTask(
+        id: 'p-up',
+        kind: TransferKind.upload,
+        label: 'p-up',
+        run: (_) async {},
+      );
+      final fBlk = q.add(blocker);
+      final fOrig = q.add(pausedUp);
+      q.pauseKind(TransferKind.upload);
+      expect(pausedUp.status, TransferStatus.paused);
+
+      // Calling startTask on an already-waiting paused task must not duplicate it.
+      final fDup = q.startTask(pausedUp);
+      expect(identical(fOrig, fDup), isTrue);
+
+      gate.complete();
+      await Future.wait([fBlk, fOrig]);
+      expect(pausedUp.status, TransferStatus.done);
+
+      // cancelKind clears _pausedKinds when nothing is running in that direction.
+      final gate2 = Completer<void>();
+      final blocker2 = TransferTask(
+        id: 'blk2',
+        kind: TransferKind.upload,
+        label: 'blk2',
+        run: (_) => gate2.future,
+      );
+      final pDl = TransferTask(
+        id: 'p-dl',
+        kind: TransferKind.download,
+        label: 'p-dl',
+        run: (_) async {},
+      );
+      final fBlk2 = q.add(blocker2);
+      final fPDl = q.add(pDl);
+      q.pauseKind(TransferKind.download);
+      q.cancelKind(TransferKind.download);
+      await fPDl;
+      expect(q.isKindPaused(TransferKind.download), isFalse);
+
+      // removeTask marks direction-paused waiting task as cancelled.
+      final pDl2 = TransferTask(
+        id: 'p-dl2',
+        kind: TransferKind.download,
+        label: 'p-dl2',
+        run: (_) async {},
+      );
+      final fPDl2 = q.add(pDl2);
+      q.pauseKind(TransferKind.download);
+      q.removeTask('p-dl2');
+      await fPDl2;
+      expect(pDl2.status, TransferStatus.cancelled);
+
+      gate2.complete();
+      await fBlk2;
       q.dispose();
     });
   });

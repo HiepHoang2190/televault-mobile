@@ -15,8 +15,14 @@ import 'vault_service.dart';
 class FolderExportResult {
   final int saved;
   final int failed;
+  final int cancelled;
   final String destRoot;
-  const FolderExportResult(this.saved, this.failed, this.destRoot);
+  const FolderExportResult(
+    this.saved,
+    this.failed,
+    this.destRoot, {
+    this.cancelled = 0,
+  });
 }
 
 /// Mọi file (không gồm marker thư mục) trong [folderPrefix] và cây con.
@@ -163,12 +169,51 @@ Future<FolderExportResult?> exportVaultFolder({
   final destRoot = p.join(target.dir, rootName);
   var saved = 0;
   var failed = 0;
+  var cancelled = 0;
 
-  for (var i = 0; i < files.length; i++) {
-    final entry = files[i];
-    onProgress?.call(i + 1, files.length, entry.name);
+  // Enqueue all uncached files upfront so the user immediately sees the full
+  // folder download queue and benefits from concurrent downloads.
+  final jobs = <({
+    VaultEntry entry,
+    String? cachedPath,
+    TransferTask? task,
+    Future<void>? done,
+  })>[];
+  for (final entry in files) {
+    final existing = await vault.readLocalPath(entry.messageId);
+    if (existing != null && File(existing).existsSync()) {
+      jobs.add((entry: entry, cachedPath: existing, task: null, done: null));
+    } else {
+      final (task, done) = vault.enqueueDownload(entry);
+      // Prevent unhandled async error reports before the loop awaits `done`.
+      done.catchError((_) {});
+      jobs.add((entry: entry, cachedPath: null, task: task, done: done));
+    }
+  }
+
+  for (var i = 0; i < jobs.length; i++) {
+    final job = jobs[i];
+    final entry = job.entry;
+    onProgress?.call(i + 1, jobs.length, entry.name);
     try {
-      final localPath = await _ensureLocalPath(vault, entry, onDownloading: onDownloading);
+      String? localPath = job.cachedPath;
+      if (localPath == null) {
+        final task = job.task!;
+        final done = job.done!;
+        if (task.status != TransferStatus.done &&
+            task.status != TransferStatus.cancelled) {
+          onDownloading?.call(task, done);
+        }
+        await done;
+        if (task.status == TransferStatus.cancelled) {
+          cancelled++;
+          continue;
+        }
+        localPath = await vault.readLocalPath(entry.messageId);
+      }
+      if (localPath == null || !File(localPath).existsSync()) {
+        throw StateError('Không tải được ${entry.name}');
+      }
       final relUnderFolder = entry.path.substring(folderPrefix.length);
       final relativePath = p.join(rootName, relUnderFolder);
       await copyToSaveAsRelative(
@@ -183,5 +228,5 @@ Future<FolderExportResult?> exportVaultFolder({
     }
   }
 
-  return FolderExportResult(saved, failed, destRoot);
+  return FolderExportResult(saved, failed, destRoot, cancelled: cancelled);
 }

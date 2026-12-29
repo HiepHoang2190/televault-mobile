@@ -586,13 +586,18 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       );
       closeDialog();
       if (!mounted || result == null) return;
-      final msg = result.failed == 0
+      final msg = result.failed == 0 && result.cancelled == 0
           ? settings.t('save_folder_ok', {'saved': '${result.saved}', 'dest': result.destRoot})
-          : settings.t('save_folder_partial', {
-              'saved': '${result.saved}',
-              'failed': '${result.failed}',
-              'dest': result.destRoot,
-            });
+          : (result.failed == 0 && result.cancelled > 0
+              ? settings.t('save_folder_cancelled', {
+                  'saved': '${result.saved}',
+                  'cancelled': '${result.cancelled}',
+                })
+              : settings.t('save_folder_partial', {
+                  'saved': '${result.saved}',
+                  'failed': '${result.failed}',
+                  'dest': result.destRoot,
+                }));
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
     } catch (err) {
       closeDialog();
