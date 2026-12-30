@@ -221,7 +221,7 @@ void main() {
       matching: find.byType(Badge),
     ), findsWidgets);
     expect(tester.getTopLeft(strip).dy,
-        greaterThanOrEqualTo(tester.getBottomLeft(find.byType(AppSearchCapsule)).dy));
+        greaterThanOrEqualTo(tester.getBottomLeft(find.byType(DriveTopBar)).dy - 48));
     expect(tester.getSize(strip).height, lessThanOrEqualTo(48));
     expect(find.text('25%'), findsOneWidget);
     expect(find.text('75%'), findsOneWidget);
@@ -436,32 +436,40 @@ void main() {
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pumpAndSettle();
 
-    // Vault picker above search, browsing scope beside the sort control.
+    // Vault picker above search (search is collapsed behind header icon on compact width).
     final menuBtn = find.byKey(const ValueKey<String>('compact-menu-btn'));
+    final searchToggle = find.byKey(const ValueKey<String>('header-search-toggle-btn'));
+    final newActionBtn = find.byKey(const ValueKey<String>('header-new-action-btn'));
     final scopeDropdown = find.byKey(const ValueKey<String>('browse-scope-dropdown'));
-    final searchCapsule = find.byType(AppSearchCapsule);
-    final foldersOnlyPill =
-        find.byKey(const ValueKey<String>('vault_search_folders_only_pill'));
-
     final vaultPicker = find.byKey(const ValueKey('header-vault-picker'));
     expect(vaultPicker, findsOneWidget);
     expect(tester.getCenter(vaultPicker).dy, tester.getCenter(menuBtn).dy);
     expect(tester.getCenter(vaultPicker).dx, greaterThan(tester.getCenter(menuBtn).dx));
-    expect(find.text('Thư mục'), findsOneWidget);
     expect(menuBtn, findsOneWidget);
+    expect(searchToggle, findsOneWidget);
+    expect(newActionBtn, findsOneWidget);
+    expect(find.byType(FloatingActionButton), findsNothing);
+    expect(find.byType(AppSearchCapsule), findsNothing);
     expect(scopeDropdown, findsOneWidget);
     expect(find.byKey(const ValueKey<String>('header-transfers-btn')), findsNothing);
     expect(find.byKey(const ValueKey<String>('header-view-toggle-btn')), findsOneWidget);
+
+    await tester.tap(searchToggle);
+    await tester.pumpAndSettle();
+    final searchCapsule = find.byType(AppSearchCapsule);
+    final foldersOnlyPill =
+        find.byKey(const ValueKey<String>('vault_search_folders_only_pill'));
+    expect(find.text('Thư mục'), findsOneWidget);
     expect(searchCapsule, findsOneWidget);
     expect(foldersOnlyPill, findsOneWidget);
     expect(
       find.byKey(const ValueKey<String>('vault_search_scope_pill')),
       findsNothing,
     );
-    expect(
-      tester.getCenter(scopeDropdown).dy,
-      greaterThan(tester.getBottomLeft(searchCapsule).dy),
-    );
+    // Close search overlay so browse-scope-dropdown and sort toolbar are visible.
+    await tester.tap(find.byKey(const ValueKey('vault-search-back')));
+    await tester.pumpAndSettle();
+    expect(scopeDropdown, findsOneWidget);
     final sort = find.byKey(const ValueKey('vault-sort-button'));
     expect(tester.getCenter(scopeDropdown).dy, closeTo(tester.getCenter(sort).dy, 1));
     expect(tester.getCenter(scopeDropdown).dx, lessThan(tester.getCenter(sort).dx));
@@ -471,6 +479,9 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('header-vault--100')));
     await tester.pumpAndSettle();
     expect(find.byType(DriveBreadcrumb), findsNothing);
+    // Re-open search for subsequent search assertions.
+    await tester.tap(searchToggle);
+    await tester.pumpAndSettle();
 
     // Vault search uses a stable hint and defaults to folders.
     final initialField = tester.widget<TextField>(find.byType(TextField));
@@ -534,13 +545,18 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(DriveBreadcrumb), findsOneWidget);
 
-    // Switch BrowseScopeDropdown to All files -> breadcrumb hides while Desktop folder toggle remains available
+    // Switch BrowseScopeDropdown to All files -> breadcrumb hides while folder toggle remains available inside expanded search
     await tester.tap(scopeDropdown);
     await tester.pumpAndSettle();
     await tester.tap(find.text(h.settings.labels['scope_files']!));
     await tester.pumpAndSettle();
     expect(find.byType(DriveBreadcrumb), findsNothing);
+    expect(foldersOnlyPill, findsNothing);
+    await tester.tap(searchToggle);
+    await tester.pumpAndSettle();
     expect(foldersOnlyPill, findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('vault-search-back')));
+    await tester.pumpAndSettle();
 
     // Switch back to Folders scope
     await tester.tap(scopeDropdown);
@@ -557,6 +573,8 @@ void main() {
     expect(scopeDropdown, findsNothing);
     expect(vaultPicker, findsNothing);
     expect(find.byKey(const ValueKey('header-vault-actions')), findsNothing);
+    await tester.tap(searchToggle);
+    await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), 'guide');
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pumpAndSettle();
@@ -567,6 +585,8 @@ void main() {
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 30)));
     await tester.pumpAndSettle();
     expect(foldersOnlyPill, findsNothing);
+    await tester.tap(searchToggle);
+    await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), 'guide');
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pumpAndSettle();
@@ -638,13 +658,14 @@ void main() {
       await tester.pumpAndSettle();
     }
 
+    final searchToggle = find.byKey(const ValueKey<String>('header-search-toggle-btn'));
     final field = find.byType(TextField);
     final back = find.byKey(const ValueKey('vault-search-back'));
     final clear = find.byTooltip(h.settings.t('search_clear_tooltip'));
     final breadcrumb = find.byType(DriveBreadcrumb);
     String draft() => tester.widget<TextField>(field).controller!.text;
     expect(find.text('Tìm kiếm gần đây'), findsNothing);
-    await tester.tap(field);
+    await tester.tap(searchToggle);
     await settleDb();
     expect(find.text('Tìm kiếm gần đây'), findsOneWidget);
     expect(find.byType(InputChip), findsNothing);
@@ -718,7 +739,7 @@ void main() {
     await settleDb();
     expect(draft(), 'naruto 21');
     expect(find.byKey(const ValueKey('browse-scope-dropdown')), findsOneWidget);
-    expect(find.byType(FloatingActionButton), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('header-new-action-btn')), findsOneWidget);
 
     // A rescan refreshes matches even if the query and folder type stay the same.
     await tester.tap(field);
@@ -777,6 +798,8 @@ void main() {
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pumpAndSettle();
 
+    await tester.tap(find.byKey(const ValueKey<String>('header-search-toggle-btn')));
+    await tester.pumpAndSettle();
     await tester.tap(
       find.byKey(const ValueKey<String>('vault_search_folders_only_pill')),
     );

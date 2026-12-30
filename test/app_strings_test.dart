@@ -96,6 +96,11 @@ void main() {
       'cover_prefetch_empty',
       'cover_prefetch_cancelled',
       'cover_prefetch_error',
+      'grid_page_range',
+      'grid_page_prev',
+      'grid_page_next',
+      'grid_jump_to_page',
+      'grid_page_item_label',
     ];
     final vi = viStrings();
     final en = enStrings();

@@ -51,6 +51,13 @@ class StoryListing extends FolderListing {
       : super([for (final story in stories) story.name], const []);
 }
 
+const _genericCategoryNames = {
+  'truyen', 'truyen tranh', 'truyen chu', 'manga', 'manhwa', 'manhua',
+  'comic', 'comics', 'book', 'books', 'ebook', 'ebooks', 'novel', 'novels',
+  'light novel', 'ln', 'doujinshi', 'library', 'vault', 'kho', 'thu muc',
+  'folder', 'folders', 'download', 'downloads',
+};
+
 const _editionTokens = {
   'cbz', 'cbr', 'cb7', 'mobi', 'epub', 'pdf', 'azw', 'azw3', 'kfx',
   'raw', 'raws', 'zip', 'rar', 'tar', '7z', 'jpg', 'jpeg', 'png', 'webp',
@@ -59,21 +66,65 @@ const _editionTokens = {
   'colour', 'mau', 'english', 'eng', 'vietsub', 'viet', 'vietnamese',
   'jp', 'jpn', 'japanese', 'file', 'files', 'dinh', 'dang', 'format',
   'ban', 'dep', 'dich', 'goc', 'dong', 'gop', 'remastered', 'v2', 'v3', 'ver',
+  'artbook', 'fanbook', 'databook', 'guidebook', 'tron', 'bo', 'fullset',
+  'prc', 'lit', 'djvu', 'txt', 'doc', 'docx',
 };
+final _yearFolder = RegExp(r'^\d{4}$');
 final _volumeNumber = RegExp(r'^(?:\d{1,3}(?:\.\d+)?\s*[-–~]\s*\d{1,3}(?:\.\d+)?|0\d{1,3})$');
 final _chapter = RegExp(
-  r'^(?:sub|subfolder|pt|ch|chap|chapter|chuong|hoi|vol|volume|tap|quyen|cuon|extra|bonus|omake|oneshot|one\s+shot|side\s+story|gaiden|phu\s+luc)\b'
-  r'|^(?:part|phan|season|ss|special|sp|ova)(?:$|\s*\d+|\s*[-–:])'
-  r'|^[spctv]\s*\d+\b|\b(?:chap|chapter|chuong|vol|volume|tap|quyen|cuon|hoi)\s*\d+',
+  r'^(?:sub|subfolder|pt|ch|chap|chapter|chuong|hoi|vol|volume|tap|quyen|cuon|extra|bonus|omake|oneshot|one\s+shot|side\s+story|gaiden|phu\s+luc|ngoai\s+truyen|tap\s+dac\s+biet|dac\s+biet|artbook|fanbook|databook|guidebook)\b'
+  r'|^(?:part|phan|season|ss|special|sp|ova|arc)(?:$|\s*\d+|\s*[-–:])'
+  r'|^[spctv]\s*\d+\b|\b(?:chap|chapter|chuong|vol|volume|tap|quyen|cuon|hoi)\s*\d+'
+  r'|^\d{1,3}\s*[-–:]\s*[^\d]|^0\d{1,3}\s*[-–:]\s*\S',
 );
 final _tag = RegExp(r'[(\[][^)\]]*[)\]]');
 final _separator = RegExp(r'[^\p{L}\p{N}]+', unicode: true);
 final _titleSuffix = RegExp(
-  r'^\d+(?: \d+)?$|(?:^| )(?:cbz|cbr|cb7|mobi|epub|pdf|azw3?|kfx|raws?|zip|rar|tar|7z|kindle|kobo|kcc|upscale|scans?|hd|hq|full|complete|colou?r(?:ed)?|mau|vol|volume|tap|quyen|cuon|chap|chapter|chuong|hoi|phan|part|season|ss|book|extra|bonus|omake|ban|dep|dich|goc|tron)\b',
+  r'^\d+(?: \d+)?$|(?:^| )(?:cbz|cbr|cb7|mobi|epub|pdf|azw3?|kfx|raws?|zip|rar|tar|7z|kindle|kobo|kcc|upscale|scans?|hd|hq|full|complete|colou?r(?:ed)?|mau|vol|volume|tap|quyen|cuon|chap|chapter|chuong|hoi|phan|part|season|ss|book|extra|bonus|omake|ban|dep|dich|goc|tron|cover|artbook|v\d+)\b',
 );
 
 String _titleKey(String plain) =>
     plain.replaceAll(_tag, ' ').replaceAll(_separator, ' ').trim();
+
+List<String> _stripEdgeEditionTokens(List<String> tokens) {
+  var start = 0;
+  var end = tokens.length;
+  while (start < end && _editionTokens.contains(tokens[start])) {
+    start++;
+  }
+  while (end > start && _editionTokens.contains(tokens[end - 1])) {
+    end--;
+  }
+  return tokens.sublist(start, end);
+}
+
+String _coreTitle(String plain) {
+  final tokens = _titleKey(plain)
+      .split(' ')
+      .where((w) => w.isNotEmpty)
+      .toList();
+  return _stripEdgeEditionTokens(tokens).join(' ');
+}
+
+bool _hasFormatOrEditionMarker(String plain) {
+  for (final match in _tag.allMatches(plain)) {
+    final inner = match.group(0)!.substring(1, match.group(0)!.length - 1);
+    final tokens = inner
+        .split(_separator)
+        .where((w) => w.isNotEmpty)
+        .toList();
+    if (tokens.isNotEmpty && tokens.every(_editionTokens.contains)) {
+      return true;
+    }
+  }
+  final untagged = _titleKey(plain)
+      .split(' ')
+      .where((w) => w.isNotEmpty)
+      .toList();
+  if (untagged.isEmpty) return false;
+  return _editionTokens.contains(untagged.first) ||
+      _editionTokens.contains(untagged.last);
+}
 
 bool isSubfolderOrFormat(String folderName, [String potentialStoryName = '']) {
   final plain = normalizeForSearch(folderName).trim();
@@ -83,13 +134,35 @@ bool isSubfolderOrFormat(String folderName, [String potentialStoryName = '']) {
   // Tagged titles must match the parent unless the entire name describes a format.
   final tokens = plain.split(_separator).where((word) => word.isNotEmpty);
   if (tokens.isNotEmpty && tokens.every(_editionTokens.contains)) return true;
-  final parent = _titleKey(normalizeForSearch(potentialStoryName));
-  if (parent.length < 2) return false;
+
+  final parentPlain = normalizeForSearch(potentialStoryName).trim();
+  if (parentPlain.isEmpty) return false;
+  final parent = _titleKey(parentPlain);
   final child = _titleKey(plain);
-  if (child == parent) return true;
-  if (!child.startsWith('$parent ')) return false;
-  final suffix = child.substring(parent.length + 1);
-  return _titleSuffix.hasMatch(suffix);
+  final parentCore = _coreTitle(parentPlain);
+  final childCore = _coreTitle(plain);
+
+  final parentIsCategory = _genericCategoryNames.contains(parentCore) ||
+      _genericCategoryNames.contains(parent);
+  if (parentIsCategory || parentCore.isEmpty || childCore.isEmpty) return false;
+
+  final hasMarker = _hasFormatOrEditionMarker(plain);
+  if (childCore == parentCore && (parentCore.length >= 2 || hasMarker)) {
+    return true;
+  }
+  if (parent.length >= 2 &&
+      child.startsWith('$parent ') &&
+      _titleSuffix.hasMatch(child.substring(parent.length + 1))) {
+    return true;
+  }
+  if (hasMarker && childCore.length >= 2 && parentCore.length >= 2) {
+    if (parentCore.startsWith('$childCore ') ||
+        parentCore.endsWith(' $childCore') ||
+        childCore.endsWith(' $parentCore')) {
+      return true;
+    }
+  }
+  return false;
 }
 
 final _epoch = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
@@ -179,6 +252,82 @@ class _FolderTotals {
   );
 }
 
+void _collapseSiblingFormatStories(
+  Map<String, ({StoryFolder story, _FolderTotals totals})> rows,
+) {
+  final byParent = <String, List<StoryFolder>>{};
+  final descendantCounts = <String, int>{};
+  for (final row in rows.values) {
+    final path = row.story.path;
+    final trimmed = path.substring(0, path.length - 1);
+    final slash = trimmed.lastIndexOf('/');
+    if (slash <= 0) continue; // direct child of root '/'
+    final parentPath = trimmed.substring(0, slash + 1);
+    byParent.putIfAbsent(parentPath, () => []).add(row.story);
+    for (final ancestor in folderPrefixes(path)) {
+      if (ancestor == path) continue;
+      descendantCounts[ancestor] = (descendantCounts[ancestor] ?? 0) + 1;
+    }
+  }
+
+  for (final entry in byParent.entries) {
+    final parentPath = entry.key;
+    final children = entry.value;
+    if (children.length < 2) continue;
+
+    final parentParts =
+        parentPath.split('/').where((p) => p.isNotEmpty).toList();
+    if (parentParts.isEmpty) continue;
+    final parentName = parentParts.last;
+    final parentPlain = normalizeForSearch(parentName).trim();
+    final parentCore = _coreTitle(parentPlain);
+    if (_genericCategoryNames.contains(parentPlain) ||
+        _genericCategoryNames.contains(parentCore) ||
+        _yearFolder.hasMatch(parentPlain)) {
+      continue;
+    }
+
+    String? sharedCore;
+    var canCollapse = true;
+    for (final child in children) {
+      final childPlain = normalizeForSearch(child.name).trim();
+      final core = _coreTitle(childPlain);
+      if (core.isEmpty || !_hasFormatOrEditionMarker(childPlain)) {
+        canCollapse = false;
+        break;
+      }
+      if (sharedCore == null) {
+        sharedCore = core;
+      } else if (sharedCore != core) {
+        canCollapse = false;
+        break;
+      }
+    }
+    if (!canCollapse) continue;
+
+    // O(1) check: ensure no unrelated deeper descendant row exists under parentPath.
+    if ((descendantCounts[parentPath] ?? 0) != children.length) continue;
+
+    for (final child in children) {
+      rows.remove(child.path);
+    }
+    final subtext = parentParts.take(parentParts.length - 1).join(' / ');
+    rows.putIfAbsent(
+      parentPath,
+      () => (
+        story: StoryFolder(
+          path: parentPath,
+          name: parentName,
+          subtext: subtext,
+          size: 0,
+          mtime: _epoch,
+        ),
+        totals: _FolderTotals(parentPath),
+      ),
+    );
+  }
+}
+
 StoryListing listStories(List<VaultEntry> all) {
   final entries = uniqueFolderEntries(all, '/');
   final rows = <String, ({StoryFolder story, _FolderTotals totals})>{};
@@ -189,6 +338,8 @@ StoryListing listStories(List<VaultEntry> all) {
     if (story == null) continue;
     rows.putIfAbsent(story.path, () => (story: story, totals: _FolderTotals(story.path)));
   }
+
+  _collapseSiblingFormatStories(rows);
 
   // A file contributes once to each matching ancestor, but only once overall.
   var matchedFiles = 0;

@@ -8,6 +8,7 @@ import '../utils/trash.dart';
 import '../utils/version_archive.dart';
 
 const _backgroundThreshold = 5000;
+const _coverBackgroundThreshold = 1000;
 
 typedef _FolderData = (FolderListing, Map<String, FolderStats>);
 
@@ -58,7 +59,7 @@ class VaultProvider extends ChangeNotifier {
       currentFolder,
       scope == BrowseScope.stories ? _stories : null,
     );
-    return _covers = _all.length >= _backgroundThreshold
+    return _covers = _all.length >= _coverBackgroundThreshold
         ? compute(_loadCovers, input)
         : SynchronousFuture(_loadCovers(input));
   }

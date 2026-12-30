@@ -25,6 +25,7 @@ import '../widgets/browse_scope_dropdown.dart';
 import '../widgets/drive_breadcrumb.dart';
 import '../widgets/floating_selection_bar.dart';
 import '../widgets/folder_tag_editor_dialog.dart';
+import '../widgets/paginated_vault_grid.dart';
 import '../widgets/text_prompt_dialog.dart';
 import '../widgets/vault_browser_views.dart';
 import '../widgets/vault_context_menu.dart';
@@ -63,6 +64,34 @@ class BrowserScreen extends StatefulWidget {
 
 class _BrowserScreenState extends State<BrowserScreen> {
   String? _lastFolder;
+  BrowseScope? _lastScope;
+  VaultViewMode? _lastViewMode;
+  bool _chromeCollapsed = false;
+
+  bool _onScrollUpdate(ScrollUpdateNotification notification) {
+    if (notification.metrics.axis != Axis.vertical) return false;
+    final delta = notification.scrollDelta ?? 0;
+    final pixels = notification.metrics.pixels;
+    if (delta > 4 && pixels > 36 && !_chromeCollapsed) {
+      setState(() => _chromeCollapsed = true);
+    } else if ((delta < -4 || pixels <= 12) && _chromeCollapsed) {
+      setState(() => _chromeCollapsed = false);
+    }
+    return false;
+  }
+
+  Widget _collapsibleChrome({required bool enabled, required Widget child}) {
+    if (!enabled) return child;
+    return ClipRect(
+      child: AnimatedAlign(
+        alignment: Alignment.topCenter,
+        heightFactor: _chromeCollapsed ? 0.0 : 1.0,
+        duration: const Duration(milliseconds: 180),
+        curve: Curves.easeOutCubic,
+        child: child,
+      ),
+    );
+  }
 
   void _onContextAction(VaultContextAction action) {
     switch (action) {
@@ -362,11 +391,24 @@ class _BrowserScreenState extends State<BrowserScreen> {
     }
   }
 
-  Widget _folderMenu(BuildContext context, String folderPath) {
+  Widget _folderMenu(
+    BuildContext context,
+    String folderPath, {
+    bool overlay = false,
+  }) {
     final inTrash = isTrashFolder(folderPath) || isInTrash(folderPath);
     final s = context.read<AppSettingsProvider>().labels;
     return PopupMenuButton<String>(
-      icon: const Icon(Icons.more_vert, size: 20),
+      padding: overlay ? EdgeInsets.zero : const EdgeInsets.all(8.0),
+      constraints: overlay ? const BoxConstraints(minWidth: 28, minHeight: 28) : null,
+      style: overlay
+          ? IconButton.styleFrom(tapTargetSize: MaterialTapTargetSize.shrinkWrap)
+          : null,
+      icon: Icon(
+        Icons.more_vert_rounded,
+        size: overlay ? 16 : 20,
+        color: overlay ? Colors.white : null,
+      ),
       onSelected: (a) => _onFolderAction(context, folderPath, a),
       itemBuilder: (_) => inTrash
           ? [
@@ -616,6 +658,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
 
   Widget _listBody(BuildContext context, VaultProvider vp, DriveUiProvider ui) {
     final s = context.watch<AppSettingsProvider>().labels;
+    final compact = AppBreakpoints.isCompact(context);
     if (vp.scope == BrowseScope.stories) {
       final stories = vp.sortedStories(ui.sortField, ui.sortDirection);
       if (stories.isEmpty) {
@@ -624,28 +667,42 @@ class _BrowserScreenState extends State<BrowserScreen> {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _sortToolbar(context, ui, s, stories.length),
-          const Divider(height: 1),
+          _collapsibleChrome(
+            enabled: compact,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _sortToolbar(context, ui, s, stories.length),
+                const Divider(height: 1),
+              ],
+            ),
+          ),
           Expanded(
-            child: ListView.builder(
-              key: _browseKey(vp, ui),
-              padding: const EdgeInsets.only(bottom: 88),
-              itemCount: stories.length,
-              itemBuilder: (context, i) {
-                final story = stories[i];
-                return VaultFolderListRow(
-                  name: story.name,
-                  counts: folderItemCount(story, s),
-                  subtitle: story.subtext.isNotEmpty ? story.subtext : null,
-                  mtime: story.mtime,
-                  size: story.size,
-                  onOpen: () {
-                    ui.clearSelection();
-                    vp.goTo(story.path);
-                  },
-                  trailing: _folderMenu(context, story.path),
-                );
-              },
+            child: NotificationListener<ScrollUpdateNotification>(
+              onNotification: _onScrollUpdate,
+              child: ListView.builder(
+                key: _browseKey(vp, ui),
+                padding: EdgeInsets.only(
+                  bottom: ui.selectedMessageIds.isNotEmpty ? 80 : 16,
+                ),
+                itemCount: stories.length,
+                itemBuilder: (context, i) {
+                  final story = stories[i];
+                  return VaultFolderListRow(
+                    name: story.name,
+                    counts: folderItemCount(story, s),
+                    subtitle: story.subtext.isNotEmpty ? story.subtext : null,
+                    mtime: story.mtime,
+                    size: story.size,
+                    onOpen: () {
+                      ui.clearSelection();
+                      vp.goTo(story.path);
+                    },
+                    trailing: _folderMenu(context, story.path),
+                  );
+                },
+              ),
             ),
           ),
         ],
@@ -662,41 +719,55 @@ class _BrowserScreenState extends State<BrowserScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _sortToolbar(context, ui, s, totalCount),
-        const Divider(height: 1),
+        _collapsibleChrome(
+          enabled: compact,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _sortToolbar(context, ui, s, totalCount),
+              const Divider(height: 1),
+            ],
+          ),
+        ),
         Expanded(
-          child: ListView.builder(
-            key: _browseKey(vp, ui),
-            padding: const EdgeInsets.only(bottom: 88),
-            itemCount: totalCount,
-            itemBuilder: (context, i) {
-              if (i < listing.folders.length) {
-                final name = listing.folders[i];
-                final folderPath = '${vp.currentFolder}$name/';
-                final stats = vp.folderStats[name];
-                return VaultFolderListRow(
-                  name: name,
-                  counts: folderItemCount(stats, s),
-                  mtime: stats?.mtime ?? defaultDate,
-                  size: stats?.size ?? 0,
-                  onOpen: () {
-                    ui.clearSelection();
-                    vp.goTo(folderPath);
-                  },
-                  trailing: _folderMenu(context, folderPath),
+          child: NotificationListener<ScrollUpdateNotification>(
+            onNotification: _onScrollUpdate,
+            child: ListView.builder(
+              key: _browseKey(vp, ui),
+              padding: EdgeInsets.only(
+                bottom: ui.selectedMessageIds.isNotEmpty ? 80 : 16,
+              ),
+              itemCount: totalCount,
+              itemBuilder: (context, i) {
+                if (i < listing.folders.length) {
+                  final name = listing.folders[i];
+                  final folderPath = '${vp.currentFolder}$name/';
+                  final stats = vp.folderStats[name];
+                  return VaultFolderListRow(
+                    name: name,
+                    counts: folderItemCount(stats, s),
+                    mtime: stats?.mtime ?? defaultDate,
+                    size: stats?.size ?? 0,
+                    onOpen: () {
+                      ui.clearSelection();
+                      vp.goTo(folderPath);
+                    },
+                    trailing: _folderMenu(context, folderPath),
+                  );
+                }
+                final entry = listing.files[i - listing.folders.length];
+                return VaultFileListRow(
+                  entry: entry,
+                  selected: ui.isSelected(entry.messageId),
+                  onTap: () => _handleFileTap(entry, listing.files),
+                  onDoubleTap: isInTrash(entry.path) ? () {} : () => widget.onOpenFile(entry),
+                  onLongPress: () => ui.toggleSelected(entry.messageId),
+                  onSecondaryTapUp: (d) => _showFileContextMenu(context, entry, d, listing.files),
+                  onAction: (a) => _onFileAction(context, entry, a),
                 );
-              }
-              final entry = listing.files[i - listing.folders.length];
-              return VaultFileListRow(
-                entry: entry,
-                selected: ui.isSelected(entry.messageId),
-                onTap: () => _handleFileTap(entry, listing.files),
-                onDoubleTap: isInTrash(entry.path) ? () {} : () => widget.onOpenFile(entry),
-                onLongPress: () => ui.toggleSelected(entry.messageId),
-                onSecondaryTapUp: (d) => _showFileContextMenu(context, entry, d, listing.files),
-                onAction: (a) => _onFileAction(context, entry, a),
-              );
-            },
+              },
+            ),
           ),
         ),
       ],
@@ -723,7 +794,12 @@ class _BrowserScreenState extends State<BrowserScreen> {
     final compact = AppBreakpoints.isCompact(context);
     final hPad = AppBreakpoints.horizontalInset(context);
     final scaled = MediaQuery.textScalerOf(context).scale(14);
-    final activeChatId = context.read<SessionProvider>().activeVaultChatId;
+    int? activeChatId;
+    try {
+      activeChatId = context.read<SessionProvider>().activeVaultChatId;
+    } catch (_) {
+      activeChatId = vp.activeChatId;
+    }
     CoverCacheService? coverService;
     try {
       coverService = context.read<CoverCacheService>();
@@ -738,42 +814,66 @@ class _BrowserScreenState extends State<BrowserScreen> {
       final hasCovers = storyCovers.values.any((m) => m.hasCover || m.hasFormats);
       final gridDelegate = SliverGridDelegateWithMaxCrossAxisExtent(
         maxCrossAxisExtent: compact ? 176.0 : 180.0,
-        mainAxisSpacing: 12,
-        crossAxisSpacing: 12,
+        mainAxisSpacing: 10,
+        crossAxisSpacing: 10,
         mainAxisExtent: hasCovers
-            ? math.max(216.0, 170.0 + scaled * 3.0)
-            : math.max(152.0, 110.0 + scaled * 3.0),
+            ? math.max(198.0, 152.0 + scaled * 2.8)
+            : math.max(144.0, 104.0 + scaled * 2.8),
       );
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _sortToolbar(context, ui, s, stories.length),
-          const Divider(height: 1),
+          _collapsibleChrome(
+            enabled: compact,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _sortToolbar(context, ui, s, stories.length),
+                const Divider(height: 1),
+              ],
+            ),
+          ),
           Expanded(
-            child: GridView.builder(
-              key: _browseKey(vp, ui),
-              padding: EdgeInsets.fromLTRB(hPad, 12, hPad, 88),
-              gridDelegate: gridDelegate,
-              itemCount: stories.length,
-              itemBuilder: (_, i) {
-                final story = stories[i];
-                final meta = storyCovers[story.path];
-                return VaultFolderGridTile(
-                  name: story.name,
-                  counts: folderItemCount(story, s),
-                  subtitle: story.subtext.isNotEmpty ? story.subtext : null,
-                  chatId: activeChatId,
-                  coverMessageId: meta?.coverMessageId,
-                  coverLocalPath: meta?.coverLocalPath,
-                  formats: meta?.formats ?? const [],
-                  coverService: coverService,
-                  onOpen: () {
-                    ui.clearSelection();
-                    vp.goTo(story.path);
-                  },
-                  menu: _folderMenu(context, story.path),
-                );
-              },
+            child: NotificationListener<ScrollUpdateNotification>(
+              onNotification: _onScrollUpdate,
+              child: PaginatedVaultGrid(
+                resetKey: (vp.activeChatId, vp.scope, ui.sortField, ui.sortDirection),
+                totalCount: stories.length,
+                padding: EdgeInsets.fromLTRB(
+                  hPad,
+                  10,
+                  hPad,
+                  ui.selectedMessageIds.isNotEmpty ? 80 : 16,
+                ),
+                gridDelegate: gridDelegate,
+                labels: s,
+                onPageChanged: (_) {
+                  if (_chromeCollapsed) setState(() => _chromeCollapsed = false);
+                },
+                itemBuilder: (_, i) {
+                  final story = stories[i];
+                  final meta = storyCovers[story.path];
+                  final isOverlay =
+                      (meta?.coverMessageId != null) ||
+                      (meta?.formats.isNotEmpty ?? false);
+                  return VaultFolderGridTile(
+                    name: story.name,
+                    counts: folderItemCount(story, s),
+                    subtitle: story.subtext.isNotEmpty ? story.subtext : null,
+                    chatId: activeChatId,
+                    coverMessageId: meta?.coverMessageId,
+                    coverLocalPath: meta?.coverLocalPath,
+                    formats: meta?.formats ?? const [],
+                    coverService: coverService,
+                    onOpen: () {
+                      ui.clearSelection();
+                      vp.goTo(story.path);
+                    },
+                    menu: _folderMenu(context, story.path, overlay: isOverlay),
+                  );
+                },
+              ),
             ),
           ),
         ],
@@ -788,57 +888,87 @@ class _BrowserScreenState extends State<BrowserScreen> {
     final hasCovers = subfolderCovers.values.any((m) => m.hasCover || m.hasFormats);
     final gridDelegate = SliverGridDelegateWithMaxCrossAxisExtent(
       maxCrossAxisExtent: compact ? 176.0 : 180.0,
-      mainAxisSpacing: 12,
-      crossAxisSpacing: 12,
+      mainAxisSpacing: 10,
+      crossAxisSpacing: 10,
       mainAxisExtent: hasCovers
-          ? math.max(216.0, 170.0 + scaled * 3.0)
-          : math.max(152.0, 110.0 + scaled * 3.0),
+          ? math.max(198.0, 152.0 + scaled * 2.8)
+          : math.max(144.0, 104.0 + scaled * 2.8),
     );
     final totalCount = listing.folders.length + listing.files.length;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _sortToolbar(context, ui, s, totalCount),
-        const Divider(height: 1),
+        _collapsibleChrome(
+          enabled: compact,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _sortToolbar(context, ui, s, totalCount),
+              const Divider(height: 1),
+            ],
+          ),
+        ),
         Expanded(
-          child: GridView.builder(
-            key: _browseKey(vp, ui),
-            padding: EdgeInsets.fromLTRB(hPad, 12, hPad, 88),
-            gridDelegate: gridDelegate,
-            itemCount: totalCount,
-            itemBuilder: (_, i) {
-              if (i < listing.folders.length) {
-                final name = listing.folders[i];
-                final folderPath = '${vp.currentFolder}$name/';
-                final meta = subfolderCovers[name];
-                return VaultFolderGridTile(
-                  name: name,
-                  counts: folderItemCount(vp.folderStats[name], s),
+          child: NotificationListener<ScrollUpdateNotification>(
+            onNotification: _onScrollUpdate,
+            child: PaginatedVaultGrid(
+              resetKey: (
+                vp.activeChatId,
+                vp.scope,
+                vp.currentFolder,
+                ui.sortField,
+                ui.sortDirection,
+              ),
+              totalCount: totalCount,
+              padding: EdgeInsets.fromLTRB(
+                hPad,
+                10,
+                hPad,
+                ui.selectedMessageIds.isNotEmpty ? 80 : 16,
+              ),
+              gridDelegate: gridDelegate,
+              labels: s,
+              onPageChanged: (_) {
+                if (_chromeCollapsed) setState(() => _chromeCollapsed = false);
+              },
+              itemBuilder: (_, i) {
+                if (i < listing.folders.length) {
+                  final name = listing.folders[i];
+                  final folderPath = '${vp.currentFolder}$name/';
+                  final meta = subfolderCovers[name];
+                  final isOverlay =
+                      (meta?.coverMessageId != null) ||
+                      (meta?.formats.isNotEmpty ?? false);
+                  return VaultFolderGridTile(
+                    name: name,
+                    counts: folderItemCount(vp.folderStats[name], s),
+                    chatId: activeChatId,
+                    coverMessageId: meta?.coverMessageId,
+                    coverLocalPath: meta?.coverLocalPath,
+                    formats: meta?.formats ?? const [],
+                    coverService: coverService,
+                    onOpen: () {
+                      ui.clearSelection();
+                      vp.goTo(folderPath);
+                    },
+                    menu: _folderMenu(context, folderPath, overlay: isOverlay),
+                  );
+                }
+                final entry = listing.files[i - listing.folders.length];
+                return VaultFileGridTile(
+                  entry: entry,
                   chatId: activeChatId,
-                  coverMessageId: meta?.coverMessageId,
-                  coverLocalPath: meta?.coverLocalPath,
-                  formats: meta?.formats ?? const [],
                   coverService: coverService,
-                  onOpen: () {
-                    ui.clearSelection();
-                    vp.goTo(folderPath);
-                  },
-                  menu: _folderMenu(context, folderPath),
+                  selected: ui.isSelected(entry.messageId),
+                  onTap: () => _handleFileTap(entry, listing.files),
+                  onDoubleTap: isInTrash(entry.path) ? () {} : () => widget.onOpenFile(entry),
+                  onLongPress: () => ui.toggleSelected(entry.messageId),
+                  onSecondaryTapUp: (d) => _showFileContextMenu(context, entry, d, listing.files),
+                  onAction: (a) => _onFileAction(context, entry, a),
                 );
-              }
-              final entry = listing.files[i - listing.folders.length];
-              return VaultFileGridTile(
-                entry: entry,
-                chatId: activeChatId,
-                coverService: coverService,
-                selected: ui.isSelected(entry.messageId),
-                onTap: () => _handleFileTap(entry, listing.files),
-                onDoubleTap: isInTrash(entry.path) ? () {} : () => widget.onOpenFile(entry),
-                onLongPress: () => ui.toggleSelected(entry.messageId),
-                onSecondaryTapUp: (d) => _showFileContextMenu(context, entry, d, listing.files),
-                onAction: (a) => _onFileAction(context, entry, a),
-              );
-            },
+              },
+            ),
           ),
         ),
       ],
@@ -855,35 +985,50 @@ class _BrowserScreenState extends State<BrowserScreen> {
 
     if (_lastFolder != vp.currentFolder) {
       _lastFolder = vp.currentFolder;
+      _chromeCollapsed = false;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) context.read<DriveUiProvider>().clearSelection();
       });
     }
+    if (_lastScope != vp.scope || _lastViewMode != viewMode) {
+      _lastScope = vp.scope;
+      _lastViewMode = viewMode;
+      _chromeCollapsed = false;
+    }
 
+    final compact = AppBreakpoints.isCompact(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (showBreadcrumb) ...[
-          Material(
-            color: Theme.of(context).colorScheme.surface,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(
-                minHeight: AppUiTokens.subHeaderHeight,
-              ),
-              child: DriveBreadcrumb(
-                onSelectPath: (path) {
-                  final result = ui.resultFolder;
-                  if (result != null && !path.startsWith(result)) ui.closeSearch();
-                  vp.goTo(path);
-                },
-                onBackToResults: vp.currentFolder == ui.resultFolder
-                    ? ui.openSearch
-                    : null,
-              ),
+        if (showBreadcrumb)
+          _collapsibleChrome(
+            enabled: compact,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Material(
+                  color: Theme.of(context).colorScheme.surface,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      minHeight: AppUiTokens.subHeaderHeight,
+                    ),
+                    child: DriveBreadcrumb(
+                      onSelectPath: (path) {
+                        final result = ui.resultFolder;
+                        if (result != null && !path.startsWith(result)) ui.closeSearch();
+                        vp.goTo(path);
+                      },
+                      onBackToResults: vp.currentFolder == ui.resultFolder
+                          ? ui.openSearch
+                          : null,
+                    ),
+                  ),
+                ),
+                const Divider(height: 1),
+              ],
             ),
           ),
-          const Divider(height: 1),
-        ],
         if (vp.syncing) ...[
           const LinearProgressIndicator(minHeight: 2),
           Builder(

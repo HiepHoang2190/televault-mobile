@@ -342,6 +342,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('00000.pdf'), findsNothing);
     expect(rows.evaluate().length, inInclusiveRange(1, 40));
+    // Scroll back slightly to restore the auto-hidden sort toolbar.
+    await tester.drag(find.byType(ListView), const Offset(0, 200));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('vault-sort-button')));
     await tester.pumpAndSettle();
     await tester.tap(find.text(settings.t('col_size')));

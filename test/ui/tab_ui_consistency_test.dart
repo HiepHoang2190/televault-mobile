@@ -182,12 +182,13 @@ void main() {
         .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 30)));
     await tester.pump();
 
-    // Tab 0: Vault picker, search and browse controls stay visible in an empty Vault
+    // Tab 0: Vault picker, collapsible search icon, and browse controls stay visible in an empty Vault
     expect(
       find.byKey(const ValueKey<String>('browse-scope-dropdown')),
       findsOneWidget,
     );
-    expect(find.byType(AppSearchCapsule), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('header-search-toggle-btn')), findsOneWidget);
+    expect(find.byType(AppSearchCapsule), findsNothing);
     expect(find.byType(DriveBreadcrumb), findsNothing);
     expect(tester.takeException(), isNull);
 
@@ -201,7 +202,8 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
     expect(find.byType(AppSectionHeader), findsNothing);
-    expect(find.byType(AppSearchCapsule), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('header-search-toggle-btn')), findsOneWidget);
+    expect(find.byType(AppSearchCapsule), findsNothing);
     expect(tester.takeException(), isNull);
 
     // Tab 2: Tags — unified DriveTopBar section pill, no duplicate AppSectionHeader
@@ -215,7 +217,8 @@ void main() {
         () => Future<void>.delayed(const Duration(milliseconds: 30)));
     await tester.pump();
     expect(find.byType(AppSectionHeader), findsNothing);
-    expect(find.byType(AppSearchCapsule), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('header-search-toggle-btn')), findsOneWidget);
+    expect(find.byType(AppSearchCapsule), findsNothing);
     expect(tester.takeException(), isNull);
 
     // Tab 3: Trash — DriveBreadcrumb shown inside Trash

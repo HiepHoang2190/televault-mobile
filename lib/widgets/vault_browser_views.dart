@@ -667,19 +667,22 @@ class VaultFolderGridTile extends StatelessWidget {
                         Positioned(
                           top: 4,
                           right: 4,
-                          child: DecoratedBox(
-                            decoration: BoxDecoration(
-                              color: cs.surface.withValues(alpha: 0.78),
-                              shape: BoxShape.circle,
+                          child: SizedBox.square(
+                            dimension: 28,
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: Colors.black.withValues(alpha: 0.48),
+                                shape: BoxShape.circle,
+                              ),
+                              child: Center(child: menu!),
                             ),
-                            child: menu!,
                           ),
                         ),
                     ],
                   ),
                 ),
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+                  padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     mainAxisSize: MainAxisSize.min,
@@ -875,23 +878,39 @@ class VaultFileGridTile extends StatelessWidget {
                       Positioned(
                         top: 4,
                         right: 4,
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            color: cs.surface.withValues(alpha: 0.78),
-                            shape: BoxShape.circle,
-                          ),
-                          child: PopupMenuButton<String>(
-                            onSelected: onAction,
-                            itemBuilder: (ctx) =>
-                                menuBuilder?.call(ctx) ??
-                                fileMenuItems(
-                                  inTrash: isInTrash(entry.path),
-                                  labels: ctx.read<AppSettingsProvider>().labels,
-                                  isPinnedOffline: _isEntryPinnedOffline(
-                                    ctx,
-                                    entry.messageId,
+                        child: SizedBox.square(
+                          dimension: 28,
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: 0.48),
+                              shape: BoxShape.circle,
+                            ),
+                            child: PopupMenuButton<String>(
+                              padding: EdgeInsets.zero,
+                              icon: const Icon(
+                                Icons.more_vert_rounded,
+                                size: 16,
+                                color: Colors.white,
+                              ),
+                              constraints: const BoxConstraints(
+                                minWidth: 28,
+                                minHeight: 28,
+                              ),
+                              style: IconButton.styleFrom(
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              onSelected: onAction,
+                              itemBuilder: (ctx) =>
+                                  menuBuilder?.call(ctx) ??
+                                  fileMenuItems(
+                                    inTrash: isInTrash(entry.path),
+                                    labels: ctx.read<AppSettingsProvider>().labels,
+                                    isPinnedOffline: _isEntryPinnedOffline(
+                                      ctx,
+                                      entry.messageId,
+                                    ),
                                   ),
-                                ),
+                            ),
                           ),
                         ),
                       ),
@@ -899,7 +918,7 @@ class VaultFileGridTile extends StatelessWidget {
                   ),
                 ),
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(10, 6, 10, 8),
+                  padding: const EdgeInsets.fromLTRB(8, 5, 8, 6),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     mainAxisSize: MainAxisSize.min,
@@ -1221,7 +1240,7 @@ class VaultCompactSortBar extends StatelessWidget {
         ? Icons.arrow_upward_rounded
         : Icons.arrow_downward_rounded;
     return Padding(
-      padding: EdgeInsets.symmetric(horizontal: hPad, vertical: 6),
+      padding: EdgeInsets.symmetric(horizontal: hPad, vertical: 3),
       child: Row(
         children: [
           ConstrainedBox(

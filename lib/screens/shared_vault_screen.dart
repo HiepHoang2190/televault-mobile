@@ -12,6 +12,7 @@ import '../widgets/app_breakpoints.dart';
 import '../widgets/app_skeleton.dart';
 import '../widgets/app_ui_components.dart';
 import '../widgets/drive_breadcrumb.dart';
+import '../widgets/paginated_vault_grid.dart';
 import '../widgets/vault_browser_views.dart';
 import '../widgets/vault_menu_items.dart';
 
@@ -513,7 +514,9 @@ class SharedVaultScreen extends StatelessWidget {
                                     } catch (_) {}
                                     final scaled =
                                         MediaQuery.textScalerOf(context).scale(14);
-                                    return GridView.builder(
+                                    return PaginatedVaultGrid(
+                                      resetKey: (chatId, sv.currentFolder),
+                                      totalCount: totalCount,
                                       padding: EdgeInsets.fromLTRB(
                                         hPad,
                                         12,
@@ -530,7 +533,7 @@ class SharedVaultScreen extends StatelessWidget {
                                             ? math.max(216.0, 170.0 + scaled * 3.0)
                                             : math.max(152.0, 110.0 + scaled * 3.0),
                                       ),
-                                      itemCount: totalCount,
+                                      labels: s,
                                       itemBuilder: (context, i) {
                                         if (i < sv.folders.length) {
                                           final folder = sv.folders[i];

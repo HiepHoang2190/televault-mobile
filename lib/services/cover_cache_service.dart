@@ -47,8 +47,11 @@ class CoverCacheService {
   int _active = 0;
   final _waiters = Queue<Completer<void>>();
   final _inFlight = <String, Future<String?>>{};
+  final _inFlightCancelChecks = <String, List<bool Function()>>{};
   final _memCache = <String, String>{};
+  final _knownDiskMisses = <String>{};
   final _failedUntil = <String, DateTime>{};
+  late final String _canonicalRoot = p.canonicalize(_cacheRootPath);
   final StreamController<CoverPrefetchProgress> prefetchProgress =
       StreamController<CoverPrefetchProgress>.broadcast();
   final StreamController<({int chatId, int messageId, String path})> onCoverCached =
@@ -82,9 +85,20 @@ class CoverCacheService {
   }
 
   bool _isContained(String targetPath) {
-    final root = p.canonicalize(_cacheRootPath);
     final abs = p.canonicalize(targetPath);
-    return p.isWithin(root, abs);
+    return p.isWithin(_canonicalRoot, abs);
+  }
+
+  /// Zero-I/O memory-only lookup for fast synchronous builds while scrolling.
+  String? getMemoryCachedPath(int chatId, int messageId) {
+    if (chatId == 0 || messageId <= 0) return null;
+    return _memCache[_key(chatId, messageId)];
+  }
+
+  bool _allCallersCancelled(String key) {
+    final checks = _inFlightCancelChecks[key];
+    if (checks == null || checks.isEmpty) return false;
+    return checks.every((check) => check());
   }
 
   String? getCachedPathSync(
@@ -101,13 +115,46 @@ class CoverCacheService {
     final key = _key(chatId, messageId);
     final memo = _memCache[key];
     if (memo != null && File(memo).existsSync()) return memo;
+    if (_knownDiskMisses.contains(key)) return null;
     for (final ext in _kKnownCoverExts) {
       final candidate = _destPathFor(chatId, messageId, ext);
       if (_isContained(candidate) && File(candidate).existsSync()) {
         _memCache[key] = candidate;
+        _knownDiskMisses.remove(key);
         return candidate;
       }
     }
+    _knownDiskMisses.add(key);
+    return null;
+  }
+
+  Future<String?> _findCachedOnDiskAsync(
+    int chatId,
+    int messageId, {
+    String? existingLocalPath,
+  }) async {
+    if (existingLocalPath != null &&
+        existingLocalPath.isNotEmpty &&
+        await File(existingLocalPath).exists()) {
+      return existingLocalPath;
+    }
+    if (chatId == 0 || messageId <= 0) return null;
+    final key = _key(chatId, messageId);
+    final memo = _memCache[key];
+    if (memo != null) {
+      if (await File(memo).exists()) return memo;
+      _memCache.remove(key);
+    }
+    if (_knownDiskMisses.contains(key)) return null;
+    for (final ext in _kKnownCoverExts) {
+      final candidate = _destPathFor(chatId, messageId, ext);
+      if (_isContained(candidate) && await File(candidate).exists()) {
+        _memCache[key] = candidate;
+        _knownDiskMisses.remove(key);
+        return candidate;
+      }
+    }
+    _knownDiskMisses.add(key);
     return null;
   }
 
@@ -115,20 +162,29 @@ class CoverCacheService {
     required int chatId,
     required int messageId,
     String? existingLocalPath,
+    bool Function()? isCancelled,
   }) async {
     if (_disposed || chatId == 0 || messageId <= 0) return null;
-    final syncHit = getCachedPathSync(
+    final key = _key(chatId, messageId);
+
+    final memHit = _memCache[key];
+    if (memHit != null) return memHit;
+
+    final diskHit = await _findCachedOnDiskAsync(
       chatId,
       messageId,
       existingLocalPath: existingLocalPath,
     );
-    if (syncHit != null) return syncHit;
+    if (diskHit != null) return diskHit;
+    if (_disposed || (isCancelled?.call() ?? false)) return null;
 
-    final key = _key(chatId, messageId);
     final failExp = _failedUntil[key];
     if (failExp != null && DateTime.now().isBefore(failExp)) {
       return null;
     }
+
+    final checks = _inFlightCancelChecks.putIfAbsent(key, () => []);
+    checks.add(isCancelled ?? () => false);
 
     final existing = _inFlight[key];
     if (existing != null) return existing;
@@ -139,6 +195,7 @@ class CoverCacheService {
       return await future;
     } finally {
       _inFlight.remove(key);
+      _inFlightCancelChecks.remove(key);
     }
   }
 
@@ -162,13 +219,15 @@ class CoverCacheService {
   }
 
   Future<String?> _fetchWithSlot(int chatId, int messageId, String key) async {
+    if (_disposed || _allCallersCancelled(key)) return null;
     await _acquireSlot();
     try {
-      if (_disposed) return null;
+      if (_disposed || _allCallersCancelled(key)) return null;
       final path = await _downloadCover(chatId, messageId);
       if (_disposed) return null;
       if (path != null) {
         _memCache[key] = path;
+        _knownDiskMisses.remove(key);
         _failedUntil.remove(key);
         if (!onCoverCached.isClosed) {
           onCoverCached.add((chatId: chatId, messageId: messageId, path: path));
@@ -431,7 +490,9 @@ class CoverCacheService {
       _waiters.removeFirst().complete();
     }
     _inFlight.clear();
+    _inFlightCancelChecks.clear();
     _memCache.clear();
+    _knownDiskMisses.clear();
     _failedUntil.clear();
     unawaited(prefetchProgress.close());
     unawaited(onCoverCached.close());

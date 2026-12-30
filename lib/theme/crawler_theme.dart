@@ -1212,9 +1212,9 @@ final class CrawlerTheme {
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       ),
       navigationBarTheme: NavigationBarThemeData(
-        height: 64,
+        height: 56,
         labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
-        labelPadding: const EdgeInsets.only(top: 4, left: 2, right: 2),
+        labelPadding: const EdgeInsets.only(top: 2, left: 2, right: 2),
         iconTheme: WidgetStateProperty.resolveWith((Set<WidgetState> states) {
           if (states.contains(WidgetState.selected)) {
             return IconThemeData(

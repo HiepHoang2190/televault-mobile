@@ -11,8 +11,8 @@ final class AppUiTokens {
   static const double badgeRadius = 10.0;
   static const double skeletonRadius = 8.0;
   static const double sheetRadius = 24.0;
-  static const double shellToolbarHeight = 52.0;
-  static const double subHeaderHeight = 46.0;
+  static const double shellToolbarHeight = 48.0;
+  static const double subHeaderHeight = 40.0;
   static const double sectionGap = 16.0;
   static const double cardGap = 12.0;
   static const double compactGap = 8.0;

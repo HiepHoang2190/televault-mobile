@@ -36,7 +36,7 @@ class VaultBreadcrumbBar extends StatefulWidget {
     this.onGoUp,
     this.backTooltip,
     this.overflowTooltip,
-    this.padding = const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+    this.padding = const EdgeInsets.symmetric(horizontal: 12, vertical: 3),
     this.compactRootWhenDeep = true,
     this.collapseThreshold,
   });
@@ -166,8 +166,8 @@ class _VaultBreadcrumbBarState extends State<VaultBreadcrumbBar> {
           splashColor: cs.primary.withValues(alpha: 0.12),
           onTap: widget.onGoUp,
           child: SizedBox(
-            width: 32,
-            height: 32,
+            width: 30,
+            height: 30,
             child: Icon(
               Icons.arrow_back_rounded,
               size: 18,
@@ -276,8 +276,8 @@ class _VaultBreadcrumbBarState extends State<VaultBreadcrumbBar> {
             splashColor: cs.primary.withValues(alpha: 0.12),
             onTap: isLast ? null : () => widget.onSelectPath(item.path),
             child: SizedBox(
-              width: 32,
-              height: 32,
+              width: 30,
+              height: 30,
               child: Icon(
                 isLast ? (item.activeIcon ?? item.icon) : item.icon,
                 size: 16,
@@ -332,7 +332,7 @@ class _VaultBreadcrumbBarState extends State<VaultBreadcrumbBar> {
       selected: isLast,
       label: item.label,
       child: ConstrainedBox(
-        constraints: BoxConstraints(maxWidth: maxWidth, minHeight: 32),
+        constraints: BoxConstraints(maxWidth: maxWidth, minHeight: 30),
         child: Material(
           color: bg,
           shape: RoundedRectangleBorder(

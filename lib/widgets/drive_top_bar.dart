@@ -11,6 +11,7 @@ import '../services/telegram/channel_service.dart';
 import '../services/transfer_service.dart';
 import '../utils/search_history.dart';
 import '../utils/trash.dart';
+import 'app_breakpoints.dart';
 import 'app_ui_components.dart';
 import 'vault_search_history.dart';
 
@@ -28,6 +29,7 @@ class DriveTopBar extends StatefulWidget {
   final VoidCallback? onRescanPressed;
   final VoidCallback? onPrefetchCoversPressed;
   final bool prefetchCoversRunning;
+  final VoidCallback? onNewActionPressed;
 
   const DriveTopBar({
     super.key,
@@ -41,6 +43,7 @@ class DriveTopBar extends StatefulWidget {
     this.onRescanPressed,
     this.onPrefetchCoversPressed,
     this.prefetchCoversRunning = false,
+    this.onNewActionPressed,
   });
 
   @override
@@ -52,6 +55,7 @@ class _DriveTopBarState extends State<DriveTopBar> {
   late final FocusNode _focusNode;
   DriveSection? _lastSection;
   List<String> _searchHistory = const [];
+  bool _searchExpanded = false;
 
   @override
   void initState() {
@@ -237,10 +241,13 @@ class _DriveTopBarState extends State<DriveTopBar> {
         vp != null &&
         isTrashOrInTrash(vp.currentFolder);
 
-    if (_lastSection != null && _lastSection != ui.section && _focusNode.hasFocus) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _focusNode.hasFocus) _focusNode.unfocus();
-      });
+    if (_lastSection != null && _lastSection != ui.section) {
+      _searchExpanded = false;
+      if (_focusNode.hasFocus) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _focusNode.hasFocus) _focusNode.unfocus();
+        });
+      }
     }
     _lastSection = ui.section;
 
@@ -255,10 +262,18 @@ class _DriveTopBarState extends State<DriveTopBar> {
       });
     }
 
-    final showSearchRow = ui.isSearching ||
+    final isCompact = AppBreakpoints.isCompact(context);
+    final vaultSearch = vp != null &&
+        ui.section == DriveSection.vault &&
+        !inTrash;
+    final canSearchHere = ui.isSearching ||
         ui.section == DriveSection.vault ||
         ui.section == DriveSection.sharedVaults ||
         ui.section == DriveSection.tags;
+    final showSearchRow = !isCompact
+        ? canSearchHere
+        : (canSearchHere &&
+            (_searchExpanded || ui.searchOpen || ui.searchQuery.trim().isNotEmpty));
 
     final showRescanBtn = ui.section == DriveSection.vault &&
         !inTrash &&
@@ -308,9 +323,9 @@ class _DriveTopBarState extends State<DriveTopBar> {
                   (widget.showCompactMenuButton || widget.showMenuButton)
                       ? 8
                       : 12,
-                  6,
+                  4,
                   8,
-                  showSearchRow ? 4 : 6,
+                  showSearchRow ? 2 : 4,
                 ),
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.center,
@@ -401,6 +416,68 @@ class _DriveTopBarState extends State<DriveTopBar> {
                                     size: 20,
                                   ),
                           ),
+                        if (isCompact && canSearchHere)
+                          IconButton(
+                            key: const ValueKey<String>(
+                                'header-search-toggle-btn'),
+                            style: IconButton.styleFrom(
+                              minimumSize: const Size(34, 34),
+                              fixedSize: const Size(34, 34),
+                              padding: EdgeInsets.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              backgroundColor: showSearchRow
+                                  ? AppUiTokens.softPrimaryFill(
+                                      cs,
+                                      theme.brightness,
+                                    )
+                                  : null,
+                              foregroundColor:
+                                  showSearchRow ? cs.primary : null,
+                            ),
+                            tooltip: s['search_hint'],
+                            icon: Icon(
+                              showSearchRow
+                                  ? Icons.search_off_rounded
+                                  : Icons.search_rounded,
+                              size: 20,
+                            ),
+                            onPressed: () {
+                              if (showSearchRow) {
+                                setState(() => _searchExpanded = false);
+                                _focusNode.unfocus();
+                                if (vaultSearch && ui.searchOpen) {
+                                  (widget.onCloseSearch ?? ui.closeSearch)();
+                                } else if (ui.isSearching) {
+                                  ui.clearSearch();
+                                }
+                              } else {
+                                setState(() => _searchExpanded = true);
+                                if (vaultSearch) ui.openSearch();
+                                WidgetsBinding.instance
+                                    .addPostFrameCallback((_) {
+                                  if (mounted) _focusNode.requestFocus();
+                                });
+                              }
+                            },
+                          ),
+                        if (widget.onNewActionPressed != null) ...[
+                          const SizedBox(width: 2),
+                          IconButton(
+                            key: const ValueKey<String>(
+                                'header-new-action-btn'),
+                            style: IconButton.styleFrom(
+                              minimumSize: const Size(32, 32),
+                              fixedSize: const Size(32, 32),
+                              padding: EdgeInsets.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              backgroundColor: cs.primary,
+                              foregroundColor: cs.onPrimary,
+                            ),
+                            tooltip: s['nav_new'],
+                            icon: const Icon(Icons.add_rounded, size: 20),
+                            onPressed: widget.onNewActionPressed,
+                          ),
+                        ],
                         if (showViewToggle)
                           IconButton(
                             key: const ValueKey<String>(
@@ -472,14 +549,11 @@ class _DriveTopBarState extends State<DriveTopBar> {
             ),
             if (showSearchRow)
               Padding(
-                padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+                padding: const EdgeInsets.fromLTRB(12, 2, 12, 6),
                 child: LayoutBuilder(
                   builder: (context, bx) {
                     final maxScopeWidth =
                         (bx.maxWidth * 0.44).clamp(96.0, 168.0);
-                    final vaultSearch = vp != null &&
-                        ui.section == DriveSection.vault &&
-                        !inTrash;
                     final active = ui.searchOpen;
                     void openSearch() {
                       ui.openSearch();
@@ -504,7 +578,14 @@ class _DriveTopBarState extends State<DriveTopBar> {
                                     active ? Icons.arrow_back_rounded : Icons.search_rounded,
                                     size: 20,
                                   ),
-                                  onPressed: active ? widget.onCloseSearch ?? ui.closeSearch : openSearch,
+                                  onPressed: active
+                                      ? () {
+                                          if (_searchExpanded && ui.searchQuery.trim().isEmpty) {
+                                            setState(() => _searchExpanded = false);
+                                          }
+                                          (widget.onCloseSearch ?? ui.closeSearch)();
+                                        }
+                                      : openSearch,
                                 )
                               : null,
                           onTap: vaultSearch ? ui.openSearch : null,
@@ -527,6 +608,9 @@ class _DriveTopBarState extends State<DriveTopBar> {
                           },
                           onCleared: () {
                             if (vaultSearch && ui.searchOpen) {
+                              if (!_searchExpanded) {
+                                setState(() => _searchExpanded = true);
+                              }
                               ui.setSearchQuery('');
                               _focusNode.requestFocus();
                             } else {
@@ -638,7 +722,7 @@ final class _HeaderSectionPill extends StatelessWidget {
     final cs = theme.colorScheme;
     final screenWidth = MediaQuery.sizeOf(context).width;
     final double maxLabelWidth =
-        screenWidth >= 600 ? 220.0 : (screenWidth < 360 ? 124.0 : 168.0);
+        screenWidth >= 600 ? 220.0 : (screenWidth < 360 ? 96.0 : 148.0);
 
     return DecoratedBox(
       decoration: BoxDecoration(

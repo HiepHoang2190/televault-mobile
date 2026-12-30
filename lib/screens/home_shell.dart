@@ -1722,7 +1722,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           final canUploadHere = (ui.section == DriveSection.vault &&
                   !isTrashOrInTrash(vp.currentFolder)) ||
               isWritableShared;
-          final showFab = !wide &&
+          final showNewAction = !wide &&
               ((ui.section == DriveSection.vault &&
                       !ui.searchOpen &&
                       ui.resultFolder == null &&
@@ -1828,13 +1828,6 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                       ),
                     )
                   : null,
-              floatingActionButton: showFab
-                  ? FloatingActionButton(
-                      tooltip: s['nav_new']!,
-                      onPressed: _showNewActionSheet,
-                      child: const Icon(Icons.add),
-                    )
-                  : null,
               body: DropTarget(
                 onDragEntered: (_) {
                   if (canUploadHere) _driveUi.setDragHover(true);
@@ -1896,6 +1889,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                                         ),
                                         onPrefetchCoversPressed: _handlePrefetchCovers,
                                         prefetchCoversRunning: running,
+                                        onNewActionPressed: showNewAction
+                                            ? _showNewActionSheet
+                                            : null,
                                       ),
                                       if (_activeTabId(ui, vp) == AppTabSettings.tabVault)
                                         VaultTransferProgressBar(

@@ -17,6 +17,7 @@ import 'app_breakpoints.dart';
 import 'app_skeleton.dart';
 import 'app_ui_components.dart';
 import 'floating_selection_bar.dart';
+import 'paginated_vault_grid.dart';
 import 'text_prompt_dialog.dart';
 import 'vault_browser_views.dart';
 import 'vault_context_menu.dart';
@@ -571,7 +572,18 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
             const Divider(height: 1),
             Expanded(
               child: ui.viewMode == VaultViewMode.grid
-                  ? GridView.builder(
+                  ? PaginatedVaultGrid(
+                      resetKey: (
+                        widget.query,
+                        widget.searchScope,
+                        widget.foldersOnly,
+                        widget.inTrash,
+                        widget.currentFolder,
+                        ui.searchOrder,
+                        ui.sortField,
+                        ui.sortDirection,
+                      ),
+                      totalCount: totalCount,
                       padding: EdgeInsets.fromLTRB(hPad, 12, hPad, 88),
                       gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
                         maxCrossAxisExtent: compact ? 176.0 : 180.0,
@@ -584,7 +596,10 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
                         mainAxisSpacing: 12,
                       ),
                       controller: _scroll,
-                      itemCount: totalCount,
+                      labels: settings.labels,
+                      onPageChanged: (_) {
+                        if (widget.vaultSearch) ui.searchOffset = 0;
+                      },
                       itemBuilder: (context, i) {
                         if (i < folders.length) {
                           final folder = folders[i];

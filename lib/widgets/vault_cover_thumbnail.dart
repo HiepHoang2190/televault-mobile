@@ -33,6 +33,7 @@ class _VaultCoverThumbnailState extends State<VaultCoverThumbnail> {
   String? _path;
   int _gen = 0;
   StreamSubscription<({int chatId, int messageId, String path})>? _cacheSub;
+  Timer? _deferTimer;
 
   @override
   void initState() {
@@ -51,61 +52,86 @@ class _VaultCoverThumbnailState extends State<VaultCoverThumbnail> {
     }
   }
 
-  void _cancelCacheSub() {
+  void _cancelPending() {
     _cacheSub?.cancel();
     _cacheSub = null;
+    _deferTimer?.cancel();
+    _deferTimer = null;
   }
 
   void _listenForCache(CoverCacheService svc, int gen) {
-    _cancelCacheSub();
+    _cacheSub?.cancel();
     _cacheSub = svc.onCoverCached.stream.listen((event) {
       if (!mounted || gen != _gen) return;
       if (event.chatId == widget.chatId && event.messageId == widget.messageId) {
-        _cancelCacheSub();
+        _cacheSub?.cancel();
+        _cacheSub = null;
         setState(() => _path = event.path);
       }
     });
   }
 
-  void _resolve() {
-    final gen = ++_gen;
-    _cancelCacheSub();
-    final existing = widget.initialLocalPath;
-    if (existing != null && existing.isNotEmpty && File(existing).existsSync()) {
-      _path = existing;
-      return;
-    }
-    final svc = widget.coverService;
-    if (svc == null || widget.chatId == 0 || widget.messageId <= 0) {
-      _path = null;
-      return;
-    }
-    final syncPath = svc.getCachedPathSync(
-      widget.chatId,
-      widget.messageId,
-      existingLocalPath: existing,
-    );
-    _path = syncPath;
-    if (syncPath != null) return;
-
+  void _startFetch(CoverCacheService svc, int gen, String? existing) {
+    if (!mounted || gen != _gen) return;
     _listenForCache(svc, gen);
     svc
         .getCoverPath(
       chatId: widget.chatId,
       messageId: widget.messageId,
       existingLocalPath: existing,
+      isCancelled: () => !mounted || gen != _gen,
     )
         .then((resolved) {
       if (!mounted || gen != _gen || resolved == null) return;
-      _cancelCacheSub();
+      _cacheSub?.cancel();
+      _cacheSub = null;
       setState(() => _path = resolved);
+    });
+  }
+
+  void _resolve() {
+    final gen = ++_gen;
+    _cancelPending();
+
+    final svc = widget.coverService;
+    final existing = widget.initialLocalPath;
+
+    // Zero-I/O fast path for covers already cached in memory.
+    final memHit = svc?.getMemoryCachedPath(widget.chatId, widget.messageId);
+    if (memHit != null) {
+      _path = memHit;
+      return;
+    }
+
+    _path = null;
+
+    if (svc == null || widget.chatId == 0 || widget.messageId <= 0) {
+      if (existing != null && existing.isNotEmpty) {
+        File(existing).exists().then((exists) {
+          if (!mounted || gen != _gen || !exists) return;
+          setState(() => _path = existing);
+        });
+      }
+      return;
+    }
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || gen != _gen) return;
+      if (Scrollable.recommendDeferredLoadingForContext(context)) {
+        _deferTimer = Timer(const Duration(milliseconds: 90), () {
+          _deferTimer = null;
+          _startFetch(svc, gen, existing);
+        });
+      } else {
+        _startFetch(svc, gen, existing);
+      }
     });
   }
 
   @override
   void dispose() {
     _gen++;
-    _cancelCacheSub();
+    _cancelPending();
     super.dispose();
   }
 

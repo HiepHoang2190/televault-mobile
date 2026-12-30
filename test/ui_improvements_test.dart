@@ -401,7 +401,8 @@ void main() {
     await tester.pump();
 
     expect(find.byType(NavigationBar), findsOneWidget);
-    expect(find.byType(FloatingActionButton), findsOneWidget);
+    expect(find.byType(FloatingActionButton), findsNothing);
+    expect(find.byKey(const ValueKey<String>('header-new-action-btn')), findsOneWidget);
     expect(find.byType(DriveSidebar), findsNothing);
 
     // Navigate to Settings tab on compact NavigationBar -> embedded SettingsScreen (no AppBar)
@@ -411,9 +412,9 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.byType(SettingsScreen), findsOneWidget);
     expect(find.byType(AppBar), findsNothing);
-    expect(find.byType(FloatingActionButton), findsNothing);
+    expect(find.byKey(const ValueKey<String>('header-new-action-btn')), findsNothing);
 
-    // Medium width (700x800) -> menu button + FAB, no NavigationBar, no persistent DriveSidebar
+    // Medium width (700x800) -> menu button + header new action, no NavigationBar, no persistent DriveSidebar
     tester.view.physicalSize = const Size(700, 800);
     await tester.pump();
     expect(find.byType(NavigationBar), findsNothing);
@@ -477,7 +478,7 @@ void main() {
 
     final navBar = tester.widget<NavigationBar>(find.byType(NavigationBar));
     expect(navBar.selectedIndex, 3);
-    expect(find.byType(FloatingActionButton), findsNothing);
+    expect(find.byKey(const ValueKey<String>('header-new-action-btn')), findsNothing);
     expect(find.text('old.txt'), findsOneWidget);
   });
 }
