@@ -368,6 +368,17 @@ class IndexDb {
         conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
+  Future<String?> getLastVaultFolder(int chatId) async {
+    final rows = await _db.query('kv',
+        where: 'key = ?', whereArgs: ['last_vault_folder_$chatId']);
+    return rows.isEmpty ? null : rows.first['value'] as String?;
+  }
+
+  Future<void> setLastVaultFolder(int chatId, String path) async {
+    await _db.insert('kv', {'key': 'last_vault_folder_$chatId', 'value': path},
+        conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
   Future<String?> getSaveAsDirectory() async {
     final rows = await _db.query('kv', where: 'key = ?', whereArgs: ['save_as_dir']);
     return rows.isEmpty ? null : rows.first['value'] as String;

@@ -71,6 +71,60 @@ void main() {
     }
   });
 
+  testWidgets('library tries biometrics first and offers password on cancel', (tester) async {
+    const channel = MethodChannel('com.televault.televault/tvenc');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    Uint8List? stored;
+    var cancel = true;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'available') return true;
+      if (call.method == 'store') {
+        stored = Uint8List.fromList(call.arguments['key'] as Uint8List);
+        return true;
+      }
+      if (call.method == 'read') return cancel ? null : stored;
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await tester.runAsync(() async {
+      await keyService.setBiometricsEnabled(true);
+      await keyService.unlockHeaderWithPassphrase(
+        sampleHeader, correctPassphrase, rememberInKeychain: true,
+      );
+      await keyService.lockDevice();
+    });
+    TvencDerivedFileKey? result;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: Builder(builder: (context) => TextButton(
+        onPressed: () async {
+          result = await showUnlockEncryptedVideoDialog(context,
+            keyService: keyService, header: sampleHeader, librarySession: true);
+        },
+        child: const Text('open'),
+      ))),
+    ));
+    Future<void> open() async {
+      await tester.tap(find.text('open'));
+      for (var i = 0; i < 40; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+        await tester.pump();
+        if (result != null || find.byType(Dialog).evaluate().isNotEmpty) break;
+      }
+      await tester.pumpAndSettle();
+    }
+
+    await open();
+    expect(find.byType(TextField), findsOneWidget);
+    expect(result, isNull);
+    await tester.tap(find.text(viStrings()['action_cancel']!));
+    await tester.pumpAndSettle();
+    cancel = false;
+    await open();
+    expect(find.byType(Dialog), findsNothing);
+    expect(result, isNotNull);
+    expect(await tester.runAsync(keyService.isUnlocked), isTrue);
+  });
+
   testWidgets(
     'showUnlockEncryptedVideoDialog shows inline error on wrong passphrase, '
     'then unlocks and saves to Keychain on matching passphrase',

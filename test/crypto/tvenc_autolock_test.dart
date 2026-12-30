@@ -1,6 +1,7 @@
+import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:televault/services/app_secure_storage.dart';
@@ -70,6 +71,130 @@ void main() {
     if (await tempDir.exists()) {
       await tempDir.delete(recursive: true);
     }
+  });
+
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('native key copy can be erased independently of the channel buffer', () {
+    final buffer = Uint8List(32)..fillRange(0, 32, 7);
+    final owned = TvencKeyService.takeNativeKey(buffer.asUnmodifiableView());
+    expect(owned, orderedEquals(buffer));
+    owned.fillRange(0, owned.length, 0);
+    expect(buffer, everyElement(7));
+    final second = TvencKeyService.takeNativeKey(buffer);
+    expect(buffer, everyElement(0));
+    expect(second, everyElement(7));
+  });
+
+  group('biometric sessions', () {
+    const channel = MethodChannel('com.televault.televault/tvenc');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final protected = <String, Uint8List>{};
+    bool cancel = false;
+    Completer<void>? pending;
+    Completer<void>? started;
+    setUp(() {
+      protected.clear();
+      cancel = false;
+      pending = null;
+      started = null;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        final id = (call.arguments as Map?)?['id'] as String? ?? '';
+        switch (call.method) {
+          case 'available':
+            return true;
+          case 'store':
+            protected[id] = Uint8List.fromList(call.arguments['key'] as Uint8List);
+            return true;
+          case 'read':
+            started?.complete();
+            await pending?.future;
+            return cancel ? null : protected[id];
+          case 'remove':
+            protected.remove(id);
+            return true;
+        }
+        return null;
+      });
+    });
+    tearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    test('background timeout survives an in-flight biometric response', () async {
+      final svc = makeService();
+      final header = await createEncryptedHeader(svc, originChatId: chatA, name: 'bg');
+      await svc.setBiometricsEnabled(true);
+      await svc.unlockHeaderWithPassphrase(header, passphrase, rememberInKeychain: true);
+      await svc.lockDevice();
+      started = Completer<void>();
+      pending = Completer<void>();
+      final read = svc.unlockWithBiometrics(header);
+      await started!.future;
+      await svc.onAppBackgrounded();
+      pending!.complete();
+      await read;
+      fakeNow = fakeNow.add(const Duration(minutes: 6));
+      await svc.onAppResumed();
+      expect(await svc.isUnlocked(), isFalse);
+    });
+
+    test('biometric channel can return read-only bytes and relock', () async {
+      final svc = makeService();
+      final header = await createEncryptedHeader(svc, originChatId: chatA, name: 'native');
+      await svc.setBiometricsEnabled(true);
+      await svc.unlockHeaderWithPassphrase(header, passphrase, rememberInKeychain: true);
+      await svc.lockDevice();
+      final response = channel.codec.encodeSuccessEnvelope(protected.values.single);
+      messenger.setMockMessageHandler(channel.name, (message) async {
+        expect(channel.codec.decodeMethodCall(message!).method, 'read');
+        return response.asUnmodifiableView();
+      });
+      expect(await svc.unlockWithBiometrics(header), isNotNull);
+      await svc.lockDevice();
+      expect(await svc.isUnlocked(), isFalse);
+      expect(await svc.tryResolveFileKeyForHeader(header), isNull);
+    });
+
+    test('only a verified password enrolls, lock requires a fresh prompt', () async {
+      final svc = makeService(defaultPolicy: TvencAutoLockPolicy.never);
+      final header = await createEncryptedHeader(svc, originChatId: chatA, name: 'bio');
+      await svc.savePassphrase(passphrase, primaryChatId: chatA);
+      await svc.setBiometricsEnabled(true);
+      expect(await svc.hasSavedPassphrase(), isFalse);
+      expect(await svc.getAutoLockPolicy(), TvencAutoLockPolicy.after5Min);
+      await svc.lockDevice();
+      await expectLater(svc.unlockHeaderWithPassphrase(header, 'invalid',
+          rememberInKeychain: true), throwsA(isA<TvencWrongPassphraseException>()));
+      expect(protected, isEmpty);
+      await svc.unlockHeaderWithPassphrase(header, passphrase, rememberInKeychain: true);
+      expect(protected.length, 1);
+      await svc.lockDevice();
+      final restarted = makeService();
+      expect(await restarted.tryResolveFileKeyForHeader(header), isNull);
+      cancel = true;
+      expect(await restarted.unlockWithBiometrics(header), isNull);
+      expect(await restarted.isUnlocked(), isFalse);
+      cancel = false;
+      expect(await restarted.unlockWithBiometrics(header), isNotNull);
+      expect(await restarted.isUnlocked(), isTrue);
+      await restarted.lockDevice();
+      pending = Completer<void>();
+      started = Completer<void>();
+      final reading = restarted.unlockWithBiometrics(header);
+      await started!.future;
+      await restarted.lockDevice();
+      pending!.complete();
+      started = null;
+      expect(await reading, isNull);
+      expect(await restarted.isUnlocked(), isFalse);
+      protected.values.single.fillRange(0, 32, 0);
+      expect(await restarted.unlockWithBiometrics(header), isNull);
+      expect(await restarted.isUnlocked(), isFalse);
+      await restarted.unlockHeaderWithPassphrase(header, passphrase, rememberInKeychain: true);
+      await restarted.lockDevice();
+      expect(await restarted.unlockWithBiometrics(header), isNotNull);
+      await restarted.setBiometricsEnabled(false);
+      expect(protected, isEmpty);
+    });
   });
 
   test('timed policy (after5Min) keeps key in RAM only and locks on app kill', () async {

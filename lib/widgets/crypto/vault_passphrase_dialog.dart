@@ -80,13 +80,26 @@ Future<TvencDerivedFileKey?> showUnlockEncryptedVideoDialog(
   BuildContext context, {
   required TvencKeyService keyService,
   required TvencHeader header,
-}) {
+  bool librarySession = false,
+}) async {
+  final labels = _readLabels(context);
+  keyService.biometricReason = labels['tvenc_unlock_title']!;
+  keyService.biometricEnrollment = labels['tvenc_bio_enroll']!;
+  keyService.biometricCancel = labels['action_cancel']!;
+  final enabled = await keyService.biometricsEnabled();
+  if (!context.mounted) return null;
+  if (enabled) {
+    final key = await keyService.unlockWithBiometrics(header);
+    if (key != null || !context.mounted) return key;
+  }
   return showDialog<TvencDerivedFileKey>(
     context: context,
     barrierDismissible: true,
     builder: (ctx) => _UnlockPassphraseDialog(
       keyService: keyService,
       header: header,
+      librarySession: librarySession,
+      biometrics: enabled,
     ),
   );
 }
@@ -444,10 +457,14 @@ class _UnlockPassphraseDialog extends StatefulWidget {
   const _UnlockPassphraseDialog({
     required this.keyService,
     required this.header,
+    required this.librarySession,
+    required this.biometrics,
   });
 
   final TvencKeyService keyService;
   final TvencHeader header;
+  final bool librarySession;
+  final bool biometrics;
 
   @override
   State<_UnlockPassphraseDialog> createState() =>
@@ -465,7 +482,8 @@ class _UnlockPassphraseDialogState extends State<_UnlockPassphraseDialog> {
   @override
   void initState() {
     super.initState();
-    _selectedPolicy = widget.keyService.defaultPolicy;
+    _selectedPolicy = widget.biometrics
+        ? TvencAutoLockPolicy.after5Min : widget.keyService.defaultPolicy;
     widget.keyService.getAutoLockPolicy().then((policy) {
       if (mounted) {
         setState(() => _selectedPolicy = policy);
@@ -523,10 +541,10 @@ class _UnlockPassphraseDialogState extends State<_UnlockPassphraseDialog> {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
 
-    return _TvencDialogShell(
+    final dialog = _TvencDialogShell(
       icon: Icons.lock_open_rounded,
       title: labels['tvenc_unlock_title']!,
-      subtitle: labels['tvenc_unlock_subtitle']!,
+      subtitle: labels[widget.librarySession ? 'library_unlock_hint' : 'tvenc_unlock_subtitle']!,
       content: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -552,34 +570,37 @@ class _UnlockPassphraseDialogState extends State<_UnlockPassphraseDialog> {
             ),
           ),
           const SizedBox(height: 8),
-          InkWell(
-            borderRadius: BorderRadius.circular(8),
-            onTap: _unlocking
-                ? null
-                : () => setState(
-                      () => _rememberInKeychain = !_rememberInKeychain,
-                    ),
-            child: Row(
-              children: [
-                Checkbox(
-                  value: _rememberInKeychain,
-                  onChanged: _unlocking
-                      ? null
-                      : (v) =>
-                          setState(() => _rememberInKeychain = v ?? false),
-                  visualDensity: VisualDensity.compact,
-                ),
-                Expanded(
-                  child: Text(
-                    labels['tvenc_autolock_label']!,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      fontWeight: FontWeight.w500,
+          if (widget.librarySession)
+            Text(labels['tvenc_autolock_label']!, style: theme.textTheme.bodySmall)
+          else
+            InkWell(
+              borderRadius: BorderRadius.circular(8),
+              onTap: _unlocking
+                  ? null
+                  : () => setState(
+                        () => _rememberInKeychain = !_rememberInKeychain,
+                      ),
+              child: Row(
+                children: [
+                  Checkbox(
+                    value: _rememberInKeychain,
+                    onChanged: _unlocking
+                        ? null
+                        : (v) =>
+                            setState(() => _rememberInKeychain = v ?? false),
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  Expanded(
+                    child: Text(
+                      labels['tvenc_autolock_label']!,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        fontWeight: FontWeight.w500,
+                      ),
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
           if (_rememberInKeychain) ...[
             const SizedBox(height: 4),
             Container(
@@ -598,7 +619,9 @@ class _UnlockPassphraseDialogState extends State<_UnlockPassphraseDialog> {
                   isExpanded: true,
                   borderRadius: BorderRadius.circular(12),
                   items: [
-                    for (final p in TvencAutoLockPolicy.values)
+                    for (final p in TvencAutoLockPolicy.values.where(
+                      (p) => !widget.biometrics || !p.persistsInKeychain,
+                    ))
                       DropdownMenuItem(
                         value: p,
                         child: Text(
@@ -654,6 +677,10 @@ class _UnlockPassphraseDialogState extends State<_UnlockPassphraseDialog> {
               : Text(labels['tvenc_action_unlock']!),
         ),
       ],
+    );
+    return PopScope<TvencDerivedFileKey>(
+      canPop: !_unlocking,
+      child: dialog,
     );
   }
 }

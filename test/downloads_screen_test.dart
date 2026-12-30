@@ -21,6 +21,18 @@ import 'package:televault/utils/file_viewer_kind.dart';
 
 import 'helpers/test_db.dart';
 
+// Simulate a native channel returning a read-only view of the result.
+class _NativeKeyService extends TvencKeyService {
+  _NativeKeyService({required super.storage, required super.accountKeyScope,
+      required super.pbkdf2Iterations, required super.defaultPolicy});
+
+  @override
+  Future<Uint8List> deriveMasterSecret(String passphrase, {required int originChatId}) async {
+    final bytes = await super.deriveMasterSecret(passphrase, originChatId: originChatId);
+    return bytes.asUnmodifiableView();
+  }
+}
+
 void main() {
   late Directory tempDir;
   late Directory offlineRoot;
@@ -231,7 +243,10 @@ void main() {
       expect(dropdown, findsOneWidget);
       await tester.tap(dropdown);
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Video').last);
+      expect(find.byType(BottomSheet), findsOneWidget);
+      expect(find.text('Tất cả định dạng'), findsOneWidget);
+      expect(find.byIcon(Icons.check_circle), findsOneWidget);
+      await tester.tap(find.text('MP4').last);
       await tester.pumpAndSettle();
 
       expect(find.text('Clip.mp4'), findsOneWidget);
@@ -239,6 +254,47 @@ void main() {
       expect(find.text('Dune.mobi'), findsNothing);
     },
   );
+
+  testWidgets('a removed format stays reset when downloaded again', (tester) async {
+    await tester.runAsync(seedSampleLibrary);
+    await tester.pumpWidget(buildHarness(onOpenItem: (_) {}));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('downloads-format-dropdown')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('MP4').last);
+    await tester.pumpAndSettle();
+    expect(find.text('Dune.mobi'), findsNothing);
+
+    await tester.runAsync(() => offlineService.removeOfflineCopy(200, 3));
+    await tester.pumpAndSettle();
+    expect(find.text('Dune.mobi'), findsOneWidget);
+    await tester.runAsync(seedSampleLibrary);
+    await tester.pumpAndSettle();
+    expect(find.text('Dune.mobi'), findsOneWidget);
+    expect(find.text('Clip.mp4'), findsOneWidget);
+  });
+
+  testWidgets('library overflow requires confirmation before clearing', (tester) async {
+    await tester.runAsync(seedSampleLibrary);
+    await tester.binding.setSurfaceSize(const Size(320, 740));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(buildHarness(onOpenItem: (_) {}, showAppBar: true));
+    await tester.pumpAndSettle();
+    expect(find.text('Thư viện'), findsOneWidget);
+    expect(find.text('Xoá tất cả'), findsNothing);
+    final menu = find.byKey(const ValueKey('downloads-actions'));
+    final filter = find.byKey(const ValueKey('downloads-format-dropdown'));
+    expect(tester.getCenter(menu).dy, closeTo(tester.getCenter(filter).dy, 1));
+    await tester.tap(menu);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Xoá tất cả'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsOneWidget);
+    await tester.tap(find.text('Huỷ'));
+    await tester.pumpAndSettle();
+    expect(offlineService.items, hasLength(3));
+    expect(find.text('Xoá tất cả'), findsNothing);
+  });
 
   testWidgets(
     'menu actions Đọc tiếp / Phát tiếp invoke onOpenItem and Xoá khỏi máy removes copy',
@@ -402,6 +458,14 @@ void main() {
     });
     await tester.pumpAndSettle();
 
+    await tester.tap(find.byKey(const ValueKey('downloads-format-dropdown')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.descendant(
+      of: find.byType(BottomSheet),
+      matching: find.text('CBZ'),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('Dune.mobi'), findsNothing);
     expect(find.text('One Piece Tập 1'), findsOneWidget);
     expect(find.text('Chapter01.cbz'), findsNothing);
   });
@@ -429,135 +493,216 @@ void main() {
     expect(find.text('VID_123.mp4.tvenc'), findsNothing);
   });
 
-  testWidgets(
-    'encrypted video thumbnail hides behind lock icon while locked, renders Image when unlocked, and hides again on lock',
-    (tester) async {
-      final kSamplePng = Uint8List.fromList(<int>[
-        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
-        0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
-        0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
-        0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
-        0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
-        0x42, 0x60, 0x82,
-      ]);
-      const encChatId = -100777888;
-      const passphrase = 'dl-screen-thumb-pass';
+  Future<void> exerciseLibraryLock(WidgetTester tester, {bool failDelete = false, bool native = false}) async {
+    final kSamplePng = Uint8List.fromList(<int>[
+      0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+      0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+      0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
+      0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+      0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+      0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+      0x42, 0x60, 0x82,
+    ]);
+    const encChatId = -100777888;
+    const passphrase = 'dl-screen-thumb-pass';
 
-      final storage = AppSecureStorage(
-        supportDirectory: () async => tempDir,
-        useFileStore: true,
-      );
-      final keyService = TvencKeyService(
-        storage: storage,
-        accountKeyScope: 'dl_thumb_widget',
-        pbkdf2Iterations: 2000,
-        defaultPolicy: TvencAutoLockPolicy.after5Min,
-      );
-      final thumbService = OfflineThumbnailService(
-        thumbRootDir: p.join(tempDir.path, 'offline_thumbs'),
-        keyService: keyService,
-        frameCapturer: (_) async => kSamplePng,
-      );
-      addTearDown(() {
-        thumbService.dispose();
-        keyService.dispose();
-      });
+    var failAfterRead = 0;
+    final storage = AppSecureStorage(
+      supportDirectory: () async {
+        if (failAfterRead > 0 && --failAfterRead == 0) {
+          throw const FileSystemException('Storage unavailable');
+        }
+        return tempDir;
+      },
+      useFileStore: true,
+    );
+    final createService = native ? _NativeKeyService.new : TvencKeyService.new;
+    final keyService = createService(
+      storage: storage,
+      accountKeyScope: 'dl_thumb_widget',
+      pbkdf2Iterations: 2000,
+      defaultPolicy: TvencAutoLockPolicy.after5Min,
+    );
+    final thumbService = OfflineThumbnailService(
+      thumbRootDir: p.join(tempDir.path, 'offline_thumbs'),
+      keyService: keyService,
+      frameCapturer: (_) async => kSamplePng,
+    );
+    addTearDown(() {
+      thumbService.dispose();
+      keyService.dispose();
+    });
 
-      await tester.runAsync(() async {
-        final chatDir = Directory(p.join(offlineRoot.path, '$encChatId'));
-        await chatDir.create(recursive: true);
-        final src = File(p.join(tempDir.path, 'raw.mp4'));
-        final dst = File(p.join(chatDir.path, '42_secret.mp4.tvenc'));
-        await src.writeAsBytes(List<int>.generate(128, (i) => i));
-        final master = await keyService.deriveMasterSecret(
-          passphrase,
-          originChatId: encChatId,
-        );
-        await TvencCipher.encryptFile(
-          source: src,
-          dest: dst,
-          originChatId: encChatId,
-          masterSecret: master,
-          meta: const TvencEmbeddedMeta(
-            originalName: 'secret.mp4',
-            mimeType: 'video/mp4',
-          ),
-          chunkPlaintextSize: 1024,
-        );
-        await db.upsertOfflineFile(
-          OfflineFileRecord(
-            chatId: encChatId,
-            messageId: 42,
-            vaultTitle: 'Vault',
-            vaultPath: '/Vid/secret.mp4.tvenc',
-            displayName: 'secret.mp4',
-            offlinePath: dst.path,
-            size: await dst.length(),
-            sha256: 'enc42',
-            kind: ViewerKind.video,
-            isEncrypted: true,
-            downloadedAt: DateTime.utc(2026, 12, 29),
-          ),
-        );
-        await offlineService.refresh();
-      });
-
-      await tester.pumpWidget(
-        MultiProvider(
-          providers: [
-            ChangeNotifierProvider<AppSettingsProvider>.value(value: settings),
-            ChangeNotifierProvider<OfflineDownloadService>.value(
-              value: offlineService,
-            ),
-            ChangeNotifierProvider<OfflineThumbnailService>.value(
-              value: thumbService,
-            ),
-          ],
-          child: MaterialApp(
-            home: Scaffold(
-              body: DownloadsScreen(onOpenItem: (_) {}),
-            ),
-          ),
+    await tester.runAsync(() async {
+      final chatDir = Directory(p.join(offlineRoot.path, '$encChatId'));
+      await chatDir.create(recursive: true);
+      final src = File(p.join(tempDir.path, 'raw.mp4'));
+      final dst = File(p.join(chatDir.path, '42_secret.mp4.tvenc'));
+      await src.writeAsBytes(List<int>.generate(128, (i) => i));
+      final master = await keyService.deriveMasterSecret(
+        passphrase,
+        originChatId: encChatId,
+      );
+      await TvencCipher.encryptFile(
+        source: src,
+        dest: dst,
+        originChatId: encChatId,
+        masterSecret: master,
+        meta: const TvencEmbeddedMeta(
+          originalName: 'secret.mp4',
+          mimeType: 'video/mp4',
+        ),
+        chunkPlaintextSize: 1024,
+      );
+      await db.upsertOfflineFile(
+        OfflineFileRecord(
+          chatId: encChatId,
+          messageId: 42,
+          vaultTitle: 'Vault',
+          vaultPath: '/Vid/secret.mp4.tvenc',
+          displayName: 'secret.mp4',
+          offlinePath: dst.path,
+          size: await dst.length(),
+          sha256: 'enc42',
+          kind: ViewerKind.video,
+          isEncrypted: true,
+          downloadedAt: DateTime.utc(2026, 12, 29),
         ),
       );
-      await tester.pumpAndSettle();
+      await offlineService.refresh();
+    });
 
-      // Locked: lock icon visible, no thumbnail Image.
-      expect(find.byIcon(Icons.lock_rounded), findsOneWidget);
-      expect(find.byType(Image), findsNothing);
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider<AppSettingsProvider>.value(value: settings),
+          ChangeNotifierProvider<OfflineDownloadService>.value(
+            value: offlineService,
+          ),
+          Provider<TvencKeyService>.value(value: keyService),
+          ChangeNotifierProvider<OfflineThumbnailService>.value(
+            value: thumbService,
+          ),
+        ],
+        child: MaterialApp(
+          home: Scaffold(
+            body: DownloadsScreen(onOpenItem: (_) {}),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
 
-      // Unlock vault -> _OfflineThumbTile detects unlock transition and loads thumbnail.
-      await tester.runAsync(() async {
-        await keyService.savePassphrase(passphrase, primaryChatId: encChatId);
-      });
+    // Locked: lock icon visible, no thumbnail Image.
+    expect(find.byIcon(Icons.lock_rounded), findsOneWidget);
+    expect(find.byType(Image), findsNothing);
+
+    final toggle = find.byKey(const ValueKey('library-video-lock'));
+    expect(toggle, findsOneWidget);
+    expect(
+      find.descendant(of: toggle, matching: find.byIcon(Icons.lock_outline_rounded)),
+      findsOneWidget,
+    );
+
+    Future<void> openUnlockDialog() async {
+      await tester.tap(toggle);
       for (var i = 0; i < 40; i++) {
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 25)),
-        );
-        await tester.pump();
-        if (find.byType(Image).evaluate().isNotEmpty) break;
-      }
-      await tester.pumpAndSettle();
-
-      expect(find.byType(Image), findsOneWidget);
-      expect(find.byIcon(Icons.lock_rounded), findsNothing);
-
-      // Re-lock -> RAM thumbnail wiped and lock icon returns immediately.
-      keyService.lockSession();
-      for (var i = 0; i < 20; i++) {
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 20)),
         );
         await tester.pump();
-        if (find.byIcon(Icons.lock_rounded).evaluate().isNotEmpty) break;
+        if (find.byType(Dialog).evaluate().isNotEmpty) break;
       }
       await tester.pumpAndSettle();
+      expect(find.text('Mở khoá'), findsOneWidget);
+      expect(find.byType(Checkbox), findsNothing);
+    }
 
-      expect(find.byIcon(Icons.lock_rounded), findsOneWidget);
-      expect(find.byType(Image), findsNothing);
-    },
+    await openUnlockDialog();
+    await tester.tap(find.text('Huỷ'));
+    await tester.pumpAndSettle();
+    expect(await tester.runAsync(keyService.isUnlocked), isFalse);
+
+    await openUnlockDialog();
+    await tester.enterText(find.byType(TextField).last, passphrase);
+    await tester.tap(find.text('Mở khoá'));
+    await tester.pump();
+    // A back gesture during verification must not look like a cancellation.
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    expect(find.byType(Dialog), findsOneWidget);
+    for (var i = 0; i < 40; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+      if (find.byType(Image).evaluate().isNotEmpty) break;
+    }
+    await tester.pumpAndSettle();
+
+    expect(find.byType(Image), findsOneWidget);
+    expect(find.byIcon(Icons.lock_rounded), findsNothing);
+
+    // Manual lock must also revoke an always-remembered session.
+    if (!native) {
+      await tester.runAsync(() => keyService.setAutoLockPolicy(TvencAutoLockPolicy.never));
+      await tester.pumpAndSettle();
+      expect(await tester.runAsync(keyService.hasSavedPassphrase), isTrue);
+    }
+    expect(
+      find.descendant(of: toggle, matching: find.byIcon(Icons.lock_open_rounded)),
+      findsOneWidget,
+    );
+    // Read the tracked vault IDs, then fail the first deletion once.
+    if (failDelete) failAfterRead = 2;
+    await tester.tap(toggle);
+    await tester.pump();
+    expect(find.byIcon(Icons.lock_rounded), findsOneWidget);
+    expect(find.byType(Image), findsNothing);
+    expect(find.descendant(of: toggle, matching: find.byIcon(Icons.lock_outline_rounded)), findsOneWidget);
+    expect(await tester.runAsync(() => keyService.tryResolveMasterSecretForChat(encChatId)), isNull);
+    Future<void> waitForMessage(String message) async {
+      for (var i = 0; i < 40; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+        if (find.text(message).evaluate().isNotEmpty) break;
+      }
+      await tester.pumpAndSettle();
+      expect(find.text(message), findsOneWidget);
+    }
+
+    if (failDelete) {
+      await waitForMessage('Thử lại');
+      expect(await tester.runAsync(keyService.isUnlocked), isFalse);
+      expect(await tester.runAsync(keyService.hasSavedPassphrase), isTrue);
+      await tester.tap(find.text('Thử lại'));
+    }
+    await waitForMessage(settings.t('tvenc_settings_locked_snack'));
+    expect(await tester.runAsync(keyService.hasSavedPassphrase), isFalse);
+    expect(find.byIcon(Icons.lock_rounded), findsOneWidget);
+    expect(await tester.runAsync(keyService.isUnlocked), isFalse);
+    expect(find.byType(Image), findsNothing);
+    if (native) {
+      await openUnlockDialog();
+      await tester.tap(find.text('Huỷ'));
+      await tester.pumpAndSettle();
+    }
+  }
+
+  testWidgets(
+    'Library relocks a password-only session with a read-only native key',
+    (tester) => exerciseLibraryLock(tester, native: true),
+  );
+  testWidgets(
+    'encrypted video thumbnail hides behind lock icon while locked, renders Image when unlocked, and hides again on lock',
+    exerciseLibraryLock,
+  );
+  testWidgets(
+    'library keeps previews locked and allows retry after storage failure',
+    (tester) => exerciseLibraryLock(tester, failDelete: true),
   );
 }

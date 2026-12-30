@@ -8,7 +8,6 @@ import '../providers/app_settings_provider.dart';
 import '../providers/drive_ui_provider.dart';
 import '../providers/shared_vault_provider.dart';
 import '../services/cover_cache_service.dart';
-import '../utils/cover_picker.dart';
 import '../widgets/app_breakpoints.dart';
 import '../widgets/app_skeleton.dart';
 import '../widgets/app_ui_components.dart';
@@ -467,6 +466,7 @@ class SharedVaultScreen extends StatelessWidget {
                                       final stats = sv.folderStats[folder];
                                       return VaultFolderListRow(
                                         name: folder,
+                                        counts: folderItemCount(stats, s),
                                         mtime: stats?.mtime ?? defaultDate,
                                         size: stats?.size ?? 0,
                                         onOpen: () => sv.goTo(
@@ -503,10 +503,7 @@ class SharedVaultScreen extends StatelessWidget {
                                 )
                               : Builder(
                                   builder: (context) {
-                                    final covers = computeSubfolderCovers(
-                                      sv.allEntries,
-                                      sv.currentFolder,
-                                    );
+                                    final covers = sv.gridCovers;
                                     final hasCovers = covers.values.any(
                                       (m) => m.hasCover || m.hasFormats,
                                     );
@@ -540,6 +537,7 @@ class SharedVaultScreen extends StatelessWidget {
                                           final meta = covers[folder];
                                           return VaultFolderGridTile(
                                             name: folder,
+                                            counts: folderItemCount(sv.folderStats[folder], s),
                                             chatId: chatId,
                                             coverMessageId: meta?.coverMessageId,
                                             coverLocalPath: meta?.coverLocalPath,

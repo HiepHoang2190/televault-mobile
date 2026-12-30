@@ -494,11 +494,11 @@ void main() {
     expect(AppTabSettings.allTabIds, contains(AppTabSettings.tabDownloads));
     expect(
       AppTabSettings.resolveTabLabel(AppTabSettings.tabDownloads, viStrings()),
-      'Đã tải về',
+      'Thư viện',
     );
     expect(
       AppTabSettings.resolveTabLabel(AppTabSettings.tabDownloads, enStrings()),
-      'Downloads',
+      'Library',
     );
   });
 }

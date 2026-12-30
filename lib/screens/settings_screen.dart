@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -9,6 +10,7 @@ import '../providers/app_settings_provider.dart';
 import '../providers/app_update_provider.dart';
 import '../providers/session_provider.dart';
 import '../services/crypto/tvenc_key_service.dart';
+import '../services/crypto/tvenc_platform.dart';
 import '../services/save_as_access.dart';
 import '../settings/app_settings.dart';
 import '../theme/crawler_theme.dart';
@@ -44,6 +46,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _paletteExpanded = false;
   bool _tabsExpanded = false;
   bool? _tvencUnlocked;
+  bool _biometricAvailable = false;
+  bool _biometricEnabled = false;
+  bool _biometricBusy = false;
   TvencAutoLockPolicy _tvencPolicy = TvencAutoLockPolicy.after5Min;
 
   TvencKeyService? _resolveKeyService() {
@@ -60,11 +65,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (ks == null) return;
     final unlocked = await ks.isUnlocked();
     final policy = await ks.getAutoLockPolicy();
+    final available = await TvencPlatform.available();
+    final enabled = await ks.biometricsEnabled();
     if (mounted) {
       setState(() {
         _tvencUnlocked = unlocked;
         _tvencPolicy = policy;
+        _biometricEnabled = enabled;
+        _biometricAvailable = available;
       });
+    }
+  }
+
+  Future<void> _toggleBiometrics(TvencKeyService keys, bool enabled) async {
+    setState(() => _biometricBusy = true);
+    try {
+      await keys.setBiometricsEnabled(enabled);
+      if (mounted) await _loadTvencStatus();
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(context.read<AppSettingsProvider>().t('tvenc_bio_failed')),
+        ));
+      }
+    } finally {
+      if (mounted) setState(() => _biometricBusy = false);
     }
   }
 
@@ -100,21 +125,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
       SnackBar(
         behavior: SnackBarBehavior.floating,
         content: Text(s['tvenc_settings_saved_snack']!),
-      ),
-    );
-  }
-
-  Future<void> _lockTvencDevice(
-    TvencKeyService keyService,
-    Map<String, String> s,
-  ) async {
-    await keyService.lockDevice();
-    if (!mounted) return;
-    setState(() => _tvencUnlocked = false);
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(
-        behavior: SnackBarBehavior.floating,
-        content: Text(s['tvenc_settings_locked_snack']!),
       ),
     );
   }
@@ -1127,6 +1137,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               ],
                             ),
                             const SizedBox(height: 12),
+                            if (Platform.isAndroid || Platform.isIOS || _biometricAvailable || _biometricEnabled)
+                              SwitchListTile(
+                                key: const ValueKey('tvenc-biometric-toggle'),
+                                contentPadding: EdgeInsets.zero,
+                                title: Text(s['tvenc_bio_title']!),
+                                subtitle: Text([
+                                  s[_biometricAvailable || _biometricEnabled
+                                      ? 'tvenc_bio_hint' : 'tvenc_bio_unavailable']!,
+                                  if (_tvencPolicy.persistsInKeychain && _biometricAvailable)
+                                    s['tvenc_bio_policy']!,
+                                ].join(' ')),
+                                value: _biometricEnabled,
+                                onChanged: _biometricBusy || (!_biometricAvailable && !_biometricEnabled)
+                                    ? null : (value) => _toggleBiometrics(keyService, value),
+                              ),
                             Text(
                               s['tvenc_autolock_label']!,
                               style: theme.textTheme.labelMedium?.copyWith(
@@ -1157,7 +1182,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   isExpanded: true,
                                   borderRadius: BorderRadius.circular(12),
                                   items: [
-                                    for (final p in TvencAutoLockPolicy.values)
+                                    for (final p in TvencAutoLockPolicy.values.where(
+                                      (p) => !_biometricEnabled || !p.persistsInKeychain,
+                                    ))
                                       DropdownMenuItem(
                                         value: p,
                                         child: Text(
@@ -1171,7 +1198,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                         ),
                                       ),
                                   ],
-                                  onChanged: (next) {
+                                  onChanged: _biometricBusy ? null : (next) {
                                     if (next != null) {
                                       unawaited(
                                         _changeTvencPolicy(keyService, next),
@@ -1191,41 +1218,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               ),
                             ),
                             const SizedBox(height: 12),
-                            Wrap(
-                              spacing: 8,
-                              runSpacing: 8,
-                              children: [
-                                FilledButton.tonalIcon(
-                                  key: const ValueKey<String>(
-                                    'settings_tvenc_configure_btn',
-                                  ),
-                                  onPressed: () => _configureTvencPassphrase(
-                                    keyService,
-                                    session,
-                                    s,
-                                  ),
-                                  icon: const Icon(
-                                    Icons.key_outlined,
-                                    size: 18,
-                                  ),
-                                  label: Text(
-                                    s['tvenc_settings_configure_btn']!,
-                                  ),
-                                ),
-                                TextButton.icon(
-                                  key: const ValueKey<String>(
-                                    'settings_tvenc_lock_btn',
-                                  ),
-                                  onPressed: tvencUnlocked
-                                      ? () => _lockTvencDevice(keyService, s)
-                                      : null,
-                                  icon: const Icon(
-                                    Icons.lock_outline_rounded,
-                                    size: 18,
-                                  ),
-                                  label: Text(s['tvenc_settings_lock_btn']!),
-                                ),
-                              ],
+                            FilledButton.tonalIcon(
+                              key: const ValueKey<String>(
+                                'settings_tvenc_configure_btn',
+                              ),
+                              onPressed: () => _configureTvencPassphrase(
+                                keyService,
+                                session,
+                                s,
+                              ),
+                              icon: const Icon(
+                                Icons.key_outlined,
+                                size: 18,
+                              ),
+                              label: Text(
+                                s['tvenc_settings_configure_btn']!,
+                              ),
                             ),
                           ],
                         ),

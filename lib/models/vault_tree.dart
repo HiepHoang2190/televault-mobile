@@ -1,4 +1,8 @@
+import 'package:collection/collection.dart' show compareNatural;
+import 'package:unorm_dart/unorm_dart.dart' as unicode;
+
 import 'vault_entry.dart';
+import '../utils/search_text.dart';
 import '../utils/trash.dart';
 import '../utils/version_archive.dart';
 
@@ -14,104 +18,204 @@ class FolderListing {
   const FolderListing(this.folders, this.files);
 }
 
-class StoryFolder {
-  final String path;
-  final String name;
-  final String subtext;
+class FolderStats {
   final int size;
   final DateTime mtime;
-
-  const StoryFolder({
-    required this.path,
-    required this.name,
-    required this.subtext,
-    required this.size,
-    required this.mtime,
+  final int fileCount;
+  final int folderCount;
+  final int totalFiles;
+  final int totalFolders;
+  const FolderStats({
+    required this.size, required this.mtime,
+    this.fileCount = 0, this.folderCount = 0,
+    this.totalFiles = 0, this.totalFolders = 0,
   });
 }
 
-bool isSubfolderOrFormat(String folderName, [String potentialStoryName = '']) {
-  if (folderName.isEmpty) return false;
-  final name = folderName.trim();
-  final fmtRegex = RegExp(r'\((cbz|cbr|mobi|epub|pdf|azw3?|raw|zip|rar|tar|7z)\)$', caseSensitive: false);
-  final fmtBracket = RegExp(r'\[(cbz|cbr|mobi|epub|pdf|azw3?|raw|zip|rar|tar|7z)\]$', caseSensitive: false);
-  final fmtOnly = RegExp(r'^(cbz|cbr|mobi|epub|pdf|azw3?|raw|zip|rar|tar|7z)$', caseSensitive: false);
-
-  if (fmtRegex.hasMatch(name) || fmtBracket.hasMatch(name) || fmtOnly.hasMatch(name)) return true;
-
-  final chRegex = RegExp(r'^(sub|subfolder|part|ch|chap|chapter|vol|volume|tập|tap|hồi|phần|phan|cuốn|cuon|book|extra|bonus|omake|side\s*story)\b', caseSensitive: false);
-  if (chRegex.hasMatch(name)) return true;
-
-  final numRegex = RegExp(r'\b(chap|chapter|vol|volume|tập|tap|hồi|phần|phan|part)\s*\d+', caseSensitive: false);
-  if (numRegex.hasMatch(name)) return true;
-
-  return false;
+class StoryFolder extends FolderStats {
+  final String path;
+  final String name;
+  final String subtext;
+  const StoryFolder({
+    required this.path, required this.name, required this.subtext,
+    required super.size, required super.mtime,
+    super.fileCount, super.folderCount, super.totalFiles, super.totalFolders,
+  });
 }
+
+class StoryListing extends FolderListing {
+  final List<StoryFolder> stories;
+  /// Count shared descendants only once across all stories.
+  final int totalFiles;
+  StoryListing(this.stories, this.totalFiles)
+      : super([for (final story in stories) story.name], const []);
+}
+
+const _editionTokens = {
+  'cbz', 'cbr', 'cb7', 'mobi', 'epub', 'pdf', 'azw', 'azw3', 'kfx',
+  'raw', 'raws', 'zip', 'rar', 'tar', '7z', 'jpg', 'jpeg', 'png', 'webp',
+  'image', 'images', 'cover', 'covers', 'kindle', 'kobo', 'kcc', 'upscale',
+  'scan', 'scans', 'hd', 'hq', 'full', 'complete', 'color', 'colored',
+  'colour', 'mau', 'english', 'eng', 'vietsub', 'viet', 'vietnamese',
+  'jp', 'jpn', 'japanese', 'file', 'files', 'dinh', 'dang', 'format',
+  'ban', 'dep', 'dich', 'goc', 'dong', 'gop', 'remastered', 'v2', 'v3', 'ver',
+};
+final _volumeNumber = RegExp(r'^(?:\d{1,3}(?:\.\d+)?\s*[-–~]\s*\d{1,3}(?:\.\d+)?|0\d{1,3})$');
+final _chapter = RegExp(
+  r'^(?:sub|subfolder|pt|ch|chap|chapter|chuong|hoi|vol|volume|tap|quyen|cuon|extra|bonus|omake|oneshot|one\s+shot|side\s+story|gaiden|phu\s+luc)\b'
+  r'|^(?:part|phan|season|ss|special|sp|ova)(?:$|\s*\d+|\s*[-–:])'
+  r'|^[spctv]\s*\d+\b|\b(?:chap|chapter|chuong|vol|volume|tap|quyen|cuon|hoi)\s*\d+',
+);
+final _tag = RegExp(r'[(\[][^)\]]*[)\]]');
+final _separator = RegExp(r'[^\p{L}\p{N}]+', unicode: true);
+final _titleSuffix = RegExp(
+  r'^\d+(?: \d+)?$|(?:^| )(?:cbz|cbr|cb7|mobi|epub|pdf|azw3?|kfx|raws?|zip|rar|tar|7z|kindle|kobo|kcc|upscale|scans?|hd|hq|full|complete|colou?r(?:ed)?|mau|vol|volume|tap|quyen|cuon|chap|chapter|chuong|hoi|phan|part|season|ss|book|extra|bonus|omake|ban|dep|dich|goc|tron)\b',
+);
+
+String _titleKey(String plain) =>
+    plain.replaceAll(_tag, ' ').replaceAll(_separator, ' ').trim();
+
+bool isSubfolderOrFormat(String folderName, [String potentialStoryName = '']) {
+  final plain = normalizeForSearch(folderName).trim();
+  if (plain.isEmpty) return false;
+  if (_volumeNumber.hasMatch(plain) || _chapter.hasMatch(plain)) return true;
+
+  // Tagged titles must match the parent unless the entire name describes a format.
+  final tokens = plain.split(_separator).where((word) => word.isNotEmpty);
+  if (tokens.isNotEmpty && tokens.every(_editionTokens.contains)) return true;
+  final parent = _titleKey(normalizeForSearch(potentialStoryName));
+  if (parent.length < 2) return false;
+  final child = _titleKey(plain);
+  if (child == parent) return true;
+  if (!child.startsWith('$parent ')) return false;
+  final suffix = child.substring(parent.length + 1);
+  return _titleSuffix.hasMatch(suffix);
+}
+
+final _epoch = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
 
 StoryFolder? extractStoryFolder(String filePath) {
-  final parts = filePath.split('/').where((p) => p.isNotEmpty).toList();
+  if (filePath.endsWith('/')) return null;
+  final parts = canonicalVaultPath(filePath).split('/').where((p) => p.isNotEmpty).toList();
   if (parts.length <= 1) return null;
+  var index = parts.length - 2;
+  while (index > 0 && isSubfolderOrFormat(parts[index], parts[index - 1])) {
+    index--;
+  }
+  final prefix = parts.take(index + 1).join('/');
+  return StoryFolder(
+    path: '/$prefix/', name: parts[index], subtext: parts.take(index).join(' / '),
+    size: 0, mtime: _epoch,
+  );
+}
 
-  var storyIndex = parts.length - 2;
-  if (storyIndex > 0) {
-    final parentName = parts[storyIndex];
-    final grandParentName = parts[storyIndex - 1];
-    if (isSubfolderOrFormat(parentName, grandParentName)) {
-      storyIndex -= 1;
-      while (storyIndex > 0) {
-        final currentName = parts[storyIndex];
-        final nextAbove = parts[storyIndex - 1];
-        if (isSubfolderOrFormat(currentName, nextAbove)) {
-          storyIndex -= 1;
-        } else {
-          break;
-        }
-      }
+// Fast path for the usual precomposed names. Keep the stored paths untouched.
+// Avoid the expensive Unicode property matcher for Latin, Vietnamese,
+// precomposed Hangul and common CJK paths. NFC handles all other scripts.
+final _needsComposition = RegExp(
+  r'[^\x00-\u02ff\u1e00-\u1eff\u2000-\u206f\u3400-\u9fff\uac00-\ud7a3]',
+);
+
+String canonicalVaultPath(String path) =>
+    _needsComposition.hasMatch(path) ? unicode.nfc(path) : path;
+
+/// SQLite keys entries by message ID. Count each path once per vault.
+Iterable<VaultEntry> uniqueFolderEntries(List<VaultEntry> all, String folder) {
+  folder = canonicalVaultPath(folder);
+  final byPath = <String, VaultEntry>{};
+  for (final entry in all) {
+    final path = canonicalVaultPath(entry.path);
+    if (!path.startsWith(folder) || isArchivedVersionPath(path)) continue;
+    if (folder == '/' && isTrashOrInTrash(path)) continue;
+    final prior = byPath[path];
+    if (prior == null || entry.messageId > prior.messageId) {
+      byPath[path] = path == entry.path ? entry : entry.copyWith(path: path);
+    }
+  }
+  return byPath.values;
+}
+
+Iterable<String> folderPrefixes(String path) sync* {
+  for (var i = path.indexOf('/', 1); i >= 0; i = path.indexOf('/', i + 1)) {
+    yield path.substring(0, i + 1);
+  }
+}
+
+class _FolderTotals {
+  final String path;
+  _FolderTotals(this.path);
+
+  int size = 0;
+  int directFiles = 0;
+  int totalFiles = 0;
+  int directFolders = 0;
+  final folders = <String>{};
+  DateTime? latest;
+  DateTime? marker;
+
+  void add(VaultEntry entry) {
+    if (entry.path == path) {
+      marker = entry.mtime;
+      return;
+    }
+    var slash = entry.path.indexOf('/', path.length);
+    if (!entry.isDir) {
+      size += entry.size;
+      totalFiles++;
+      if (slash == -1) directFiles++;
+      if (latest == null || entry.mtime.isAfter(latest!)) latest = entry.mtime;
+    }
+    while (slash >= 0) {
+      final sub = entry.path.substring(path.length, slash);
+      if (folders.add(sub) && !sub.contains('/')) directFolders++;
+      slash = entry.path.indexOf('/', slash + 1);
     }
   }
 
-  final storyPathParts = parts.sublist(0, storyIndex + 1);
-  final path = '/${storyPathParts.join('/')}/';
-  final name = parts[storyIndex];
-  final subtextParts = parts.sublist(0, storyIndex);
-  final subtext = subtextParts.join(' / ');
-
-  return StoryFolder(path: path, name: name, subtext: subtext, size: 0, mtime: DateTime.fromMillisecondsSinceEpoch(0, isUtc: true));
+  FolderStats get stats => FolderStats(
+    size: size, mtime: latest ?? marker ?? _epoch,
+    fileCount: directFiles, folderCount: directFolders,
+    totalFiles: totalFiles, totalFolders: folders.length,
+  );
 }
 
-List<StoryFolder> listStoryFolders(List<VaultEntry> all) {
-  final folderMap = <String, ({StoryFolder story, int size, DateTime mtime})>{};
-  for (final file in all) {
-    if (file.isDir || isInTrash(file.path) || isArchivedVersionPath(file.path)) continue;
+StoryListing listStories(List<VaultEntry> all) {
+  final entries = uniqueFolderEntries(all, '/');
+  final rows = <String, ({StoryFolder story, _FolderTotals totals})>{};
+  final parents = <String>{};
+  for (final file in entries) {
+    if (file.isDir || !parents.add(file.parent)) continue;
     final story = extractStoryFolder(file.path);
     if (story == null) continue;
-    final existing = folderMap[story.path];
-    if (existing == null) {
-      folderMap[story.path] = (story: story, size: file.size, mtime: file.mtime);
-    } else {
-      final newMtime = file.mtime.isAfter(existing.mtime) ? file.mtime : existing.mtime;
-      folderMap[story.path] = (
-        story: existing.story,
-        size: existing.size + file.size,
-        mtime: newMtime,
-      );
-    }
+    rows.putIfAbsent(story.path, () => (story: story, totals: _FolderTotals(story.path)));
   }
-  final out = [
-    for (final v in folderMap.values)
-      StoryFolder(
-        path: v.story.path,
-        name: v.story.name,
-        subtext: v.story.subtext,
-        size: v.size,
-        mtime: v.mtime,
-      ),
-  ]..sort((a, b) {
-      final byName = a.name.compareTo(b.name);
-      return byName != 0 ? byName : a.path.compareTo(b.path);
-    });
-  return out;
+
+  // A file contributes once to each matching ancestor, but only once overall.
+  var matchedFiles = 0;
+  for (final entry in entries) {
+    var matched = false;
+    for (final path in folderPrefixes(entry.path)) {
+      final row = rows[path];
+      if (row == null) continue;
+      row.totals.add(entry);
+      matched = true;
+    }
+    if (matched && !entry.isDir) matchedFiles++;
+  }
+  final stories = rows.values.map((row) {
+    final stats = row.totals.stats;
+    return StoryFolder(
+      path: row.story.path, name: row.story.name, subtext: row.story.subtext,
+      size: stats.size, mtime: stats.mtime, fileCount: stats.fileCount,
+      folderCount: stats.folderCount, totalFiles: stats.totalFiles,
+      totalFolders: stats.totalFolders,
+    );
+  }).toList();
+  return StoryListing(sortStoryFolders(stories, field: VaultSortField.name,
+      direction: SortDirection.ascending), matchedFiles);
 }
+
+List<StoryFolder> listStoryFolders(List<VaultEntry> all) => listStories(all).stories;
 
 List<StoryFolder> sortStoryFolders(
   List<StoryFolder> stories, {
@@ -119,29 +223,17 @@ List<StoryFolder> sortStoryFolders(
   required SortDirection direction,
 }) {
   final sorted = [...stories];
-  switch (field) {
-    case VaultSortField.name:
-      sorted.sort((a, b) {
-        final c = _compareByDirection(a.name, b.name, direction);
-        return c != 0 ? c : _compareByDirection(a.path, b.path, direction);
-      });
-    case VaultSortField.mtime:
-      sorted.sort((a, b) {
-        final c = _compareByDirection(a.mtime, b.mtime, direction);
-        return c != 0 ? c : _compareByDirection(a.name, b.name, direction);
-      });
-    case VaultSortField.size:
-      sorted.sort((a, b) {
-        final c = _compareByDirection(a.size, b.size, direction);
-        return c != 0 ? c : _compareByDirection(a.name, b.name, direction);
-      });
-  }
+  sorted.sort((a, b) {
+    var cmp = switch (field) {
+      VaultSortField.name => 0,
+      VaultSortField.size => a.size.compareTo(b.size),
+      VaultSortField.mtime => a.mtime.compareTo(b.mtime),
+    };
+    if (cmp == 0) cmp = compareNatural(a.name.toLowerCase(), b.name.toLowerCase());
+    if (cmp == 0) cmp = a.path.compareTo(b.path);
+    return direction == SortDirection.ascending ? cmp : -cmp;
+  });
   return sorted;
-}
-
-FolderListing listStories(List<VaultEntry> all) {
-  final sortedNames = listStoryFolders(all).map((s) => s.name).toSet().toList()..sort();
-  return FolderListing(sortedNames, const []);
 }
 
 FolderListing listFlatFiles(List<VaultEntry> all) {
@@ -154,12 +246,14 @@ FolderListing listFlatFiles(List<VaultEntry> all) {
 /// [folder] luôn kết thúc '/'. Trả về nội dung trực tiếp của thư mục đó.
 FolderListing listFolder(List<VaultEntry> all, String folder) {
   assert(folder.endsWith('/'));
+  folder = canonicalVaultPath(folder);
   final folders = <String>{};
   final files = <VaultEntry>[];
   for (final e in all) {
-    if (isArchivedVersionPath(e.path)) continue;
-    if (!e.path.startsWith(folder) || e.path == folder) continue;
-    final rest = e.path.substring(folder.length);
+    final path = canonicalVaultPath(e.path);
+    if (isArchivedVersionPath(path)) continue;
+    if (!path.startsWith(folder) || path == folder) continue;
+    final rest = path.substring(folder.length);
     final slash = rest.indexOf('/');
     if (slash == -1) {
       files.add(e); // file trực tiếp
@@ -177,77 +271,30 @@ FolderListing listFolder(List<VaultEntry> all, String folder) {
   return FolderListing(sortedFolders, files);
 }
 
-DateTime folderMtime(List<VaultEntry> all, String folderPath) {
-  DateTime? latest;
-  VaultEntry? marker;
-  for (final e in all) {
-    if (isArchivedVersionPath(e.path)) continue;
-    if (e.path == folderPath && e.isDir) marker = e;
-    if (e.path.startsWith(folderPath) && e.path != folderPath && !e.isDir) {
-      if (latest == null || e.mtime.isAfter(latest)) latest = e.mtime;
-    }
+FolderStats _folderStats(List<VaultEntry> all, String path) {
+  final row = _FolderTotals(canonicalVaultPath(path));
+  for (final entry in uniqueFolderEntries(all, path)) {
+    row.add(entry);
   }
-  return latest ?? marker?.mtime ?? DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+  return row.stats;
 }
 
-int folderSize(List<VaultEntry> all, String folderPath) {
-  var total = 0;
-  for (final e in all) {
-    if (isArchivedVersionPath(e.path)) continue;
-    if (e.path.startsWith(folderPath) && e.path != folderPath && !e.isDir) {
-      total += e.size;
-    }
-  }
-  return total;
-}
+DateTime folderMtime(List<VaultEntry> all, String folderPath) =>
+    _folderStats(all, folderPath).mtime;
 
-class FolderStats {
-  final int size;
-  final DateTime mtime;
-  const FolderStats({required this.size, required this.mtime});
-}
+int folderSize(List<VaultEntry> all, String folderPath) =>
+    _folderStats(all, folderPath).size;
 
 Map<String, FolderStats> computeSubfolderStats(List<VaultEntry> all, String currentFolder) {
-  final epoch0 = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
-  final stats = <String, ({int size, DateTime? latestFileMtime, DateTime? markerMtime})>{};
-  for (final e in all) {
-    if (isArchivedVersionPath(e.path)) continue;
-    if (!e.path.startsWith(currentFolder) || e.path == currentFolder) continue;
-    final rest = e.path.substring(currentFolder.length);
-    final slash = rest.indexOf('/');
-    if (slash == -1) continue;
-    final subName = rest.substring(0, slash);
-    if (currentFolder == '/' &&
-        (subName == kTrashFolderName || subName == kVersionArchiveRootName)) {
-      continue;
-    }
-
-    final cur = stats[subName];
-    if (e.isDir) {
-      if (e.path == '$currentFolder$subName/') {
-        stats[subName] = (
-          size: cur?.size ?? 0,
-          latestFileMtime: cur?.latestFileMtime,
-          markerMtime: e.mtime,
-        );
-      } else if (cur == null) {
-        stats[subName] = (size: 0, latestFileMtime: null, markerMtime: null);
-      }
-    } else {
-      final prevLatest = cur?.latestFileMtime;
-      final newLatest = prevLatest == null || e.mtime.isAfter(prevLatest) ? e.mtime : prevLatest;
-      stats[subName] = (
-        size: (cur?.size ?? 0) + e.size,
-        latestFileMtime: newLatest,
-        markerMtime: cur?.markerMtime,
-      );
-    }
+  currentFolder = canonicalVaultPath(currentFolder);
+  final rows = <String, _FolderTotals>{};
+  for (final entry in uniqueFolderEntries(all, currentFolder)) {
+    final slash = entry.path.indexOf('/', currentFolder.length);
+    if (slash < 0) continue;
+    final name = entry.path.substring(currentFolder.length, slash);
+    rows.putIfAbsent(name, () => _FolderTotals('$currentFolder$name/')).add(entry);
   }
-
-  return stats.map((k, v) {
-    final mtime = v.latestFileMtime ?? v.markerMtime ?? epoch0;
-    return MapEntry(k, FolderStats(size: v.size, mtime: mtime));
-  });
+  return rows.map((name, row) => MapEntry(name, row.stats));
 }
 
 int _compareByDirection<T extends Comparable<T>>(T a, T b, SortDirection direction) {
@@ -259,6 +306,7 @@ FolderListing sortFolderListing(
   FolderListing listing,
   List<VaultEntry> all,
   String currentFolder, {
+  Map<String, FolderStats>? folderStats,
   required VaultSortField field,
   required SortDirection direction,
 }) {
@@ -271,7 +319,7 @@ FolderListing sortFolderListing(
       files.sort((a, b) => _compareByDirection(a.name, b.name, direction));
     case VaultSortField.mtime:
       final epoch0 = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
-      final stats = computeSubfolderStats(all, currentFolder);
+      final stats = folderStats ?? computeSubfolderStats(all, currentFolder);
       folders.sort((a, b) => _compareByDirection(
             stats[a]?.mtime ?? epoch0,
             stats[b]?.mtime ?? epoch0,
@@ -279,7 +327,7 @@ FolderListing sortFolderListing(
           ));
       files.sort((a, b) => _compareByDirection(a.mtime, b.mtime, direction));
     case VaultSortField.size:
-      final stats = computeSubfolderStats(all, currentFolder);
+      final stats = folderStats ?? computeSubfolderStats(all, currentFolder);
       folders.sort((a, b) => _compareByDirection(
             stats[a]?.size ?? 0,
             stats[b]?.size ?? 0,

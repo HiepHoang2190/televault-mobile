@@ -25,6 +25,47 @@ class FakeIndexDb extends Fake implements IndexDb {
 }
 
 void main() {
+  test('rebuilds reuse sort and covers until navigation or refresh', () async {
+    final files = [
+      VaultEntry(messageId: 1, path: '/Books/A/cover.jpg', size: 10,
+          sha256: '', mtime: DateTime.utc(2026)),
+    ];
+    final vp = VaultProvider(FakeIndexDb(files));
+    await vp.refresh();
+    await vp.goTo('/Books/');
+    final covers = vp.gridCovers;
+    expect((await covers)['A']!.coverMessageId, 1);
+    vp.setSyncing(true);
+    expect(vp.gridCovers, same(covers));
+    vp.setScope(BrowseScope.stories);
+    final stories = vp.sortedStories(VaultSortField.size, SortDirection.descending);
+    expect(vp.sortedStories(VaultSortField.size, SortDirection.descending), same(stories));
+    final storyCovers = vp.gridCovers;
+    expect((await storyCovers)['/Books/A/']!.coverMessageId, 1);
+    files.clear();
+    await vp.refresh();
+    expect(await vp.gridCovers, isEmpty);
+    expect(vp.listing.folders, isEmpty);
+  });
+
+  test('large vault work cannot overwrite newer navigation', () async {
+    final files = List.generate(6000, (i) => VaultEntry(
+      messageId: i + 1, path: '/Books/A/CBZ/$i.cbz', size: 1,
+      sha256: '', mtime: DateTime.utc(2026),
+    ));
+    final vp = VaultProvider(FakeIndexDb(files));
+    await vp.refresh();
+    expect(vp.folderStats['Books']!.totalFiles, 6000);
+    final pending = vp.setScope(BrowseScope.stories);
+    await vp.goTo('/Books/');
+    await pending;
+    expect(vp.listing.folders, ['A']);
+    expect(vp.loadingListing, isFalse);
+    await vp.setScope(BrowseScope.stories);
+    expect((await vp.gridCovers)['/Books/A/']!.formats, ['cbz']);
+    expect((vp.listing as StoryListing).totalFiles, 6000);
+  });
+
   group('BrowseScope DB Logic Tests', () {
     late IndexDb db;
     late String dbPath;
@@ -97,6 +138,28 @@ void main() {
       expect(byName().files.length, 2);
       vp.setScope(BrowseScope.folders);
       expect(byName().folders, ['Manga']);
+    });
+
+    test('SQLite story sort uses recursive size and isolates Trash', () async {
+      for (final (id, path, size) in [
+        (4, '/Manga/Naruto/cover.jpg', 10),
+        (5, '/Manga/Naruto/Custom/Deep/a.cbz', 500),
+        (6, '/Rác/Manga/Naruto/old.cbz', 900),
+      ]) {
+        await db.upsert(VaultEntry(messageId: id, path: path, size: size,
+            sha256: '', mtime: DateTime.utc(2026, 1, id)));
+      }
+      final vp = VaultProvider(db)..setScope(BrowseScope.stories);
+      await vp.refresh();
+      expect(vp.sortedListing(VaultSortField.size, SortDirection.descending).folders.first, 'Naruto');
+      final story = vp.sortedStories(VaultSortField.size, SortDirection.descending).first;
+      expect(story.size, 610);
+      expect(story.totalFiles, 3);
+      expect(story.folderCount, 1);
+      expect(story.totalFolders, 2);
+      await vp.goTo('/Rác/');
+      expect(vp.scope, BrowseScope.folders);
+      expect(vp.listing.folders, ['Manga']);
     });
 
     test('VaultProvider stories scope groups manga story folders', () async {
@@ -185,6 +248,50 @@ void main() {
     await tester.pumpAndSettle();
     expect(sheet, findsNothing);
     expect(selected, [21]);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('story row shows all files and direct subfolders on a narrow screen', (tester) async {
+    tester.view.physicalSize = const Size(320, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final db = FakeIndexDb([
+      for (final (id, path) in [
+        (1, '/Books/Hero/cover.jpg'),
+        (2, '/Books/Hero/CBZ/Vol 01/a.cbz'),
+        (3, '/Books/Hero/CBZ/Vol 02/b.cbz'),
+      ])
+        VaultEntry(messageId: id, path: path, size: 100, sha256: '', mtime: DateTime.utc(2026)),
+    ]);
+    final vp = VaultProvider(db)..setScope(BrowseScope.stories);
+    await vp.refresh();
+    final ui = DriveUiProvider();
+    final settings = AppSettingsProvider();
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider.value(value: settings),
+          ChangeNotifierProvider.value(value: ui),
+          ChangeNotifierProvider.value(value: vp),
+        ],
+        child: MaterialApp(
+          home: Scaffold(
+            body: BrowserScreen(
+              onOpenFile: (_) {},
+              onPreviewFile: (_) {},
+              onSaveFile: (_) async {},
+              onSaveFolder: (_) {},
+              onCreateFolderInCurrent: () {},
+              onUploadFiles: () {},
+              onUploadFolder: () {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('1 thư mục con'), findsOneWidget);
+    expect(find.textContaining('3 tệp'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 

@@ -91,10 +91,42 @@ List<PopupMenuEntry<String>> fileMenuItems({
   ];
 }
 
+String? folderItemCount(FolderStats? stats, Map<String, String> labels) {
+  if (stats == null) return null;
+  final folders = stats.folderCount;
+  final files = stats.totalFiles;
+  if (folders == 0 && files == 0) return labels['folder_no_items'];
+  return [
+    if (folders > 0)
+      labels[folders == 1 ? 'folder_one_child' : 'folder_children']!
+          .replaceAll('{n}', '$folders'),
+    if (files > 0)
+      labels[files == 1 ? 'folder_one_file' : 'folder_files']!
+          .replaceAll('{n}', '$files'),
+  ].join(' · ');
+}
+
+class _FolderCounts extends StatelessWidget {
+  final String text;
+  const _FolderCounts(this.text);
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return FittedBox(
+      fit: BoxFit.scaleDown,
+      child: Text(text, style: theme.textTheme.bodySmall?.copyWith(
+        color: theme.colorScheme.onSurfaceVariant,
+      )),
+    );
+  }
+}
+
 class VaultFolderListRow extends StatelessWidget {
   final Widget? searchTitle;
   final String name;
   final String? subtitle;
+  final String? counts;
   final DateTime mtime;
   final int size;
   final VoidCallback onOpen;
@@ -106,6 +138,7 @@ class VaultFolderListRow extends StatelessWidget {
     this.searchTitle,
     required this.name,
     this.subtitle,
+    this.counts,
     required this.mtime,
     required this.size,
     required this.onOpen,
@@ -179,9 +212,9 @@ class VaultFolderListRow extends StatelessWidget {
     String sizeText,
   ) {
     final parts = <String>[
+      if (searchTitle == null && sizeText != '—') sizeText,
       if (subtitle != null && subtitle!.isNotEmpty) subtitle!,
       if (searchTitle == null && mtimeText != '—') mtimeText,
-      if (searchTitle == null && sizeText != '—') sizeText,
     ];
     final meta = parts.isEmpty ? '—' : parts.join(' · ');
 
@@ -204,6 +237,7 @@ class VaultFolderListRow extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 2),
+              if (counts != null) _FolderCounts(counts!),
               Text(
                 meta,
                 maxLines: 1,
@@ -246,6 +280,7 @@ class VaultFolderListRow extends StatelessWidget {
                   fontWeight: FontWeight.w600,
                 ),
               ),
+              if (counts != null) _FolderCounts(counts!),
               if (subtitle != null && subtitle!.isNotEmpty)
                 Text(
                   subtitle!,
@@ -522,6 +557,7 @@ class VaultFolderGridTile extends StatelessWidget {
   final Widget? searchTitle;
   final String name;
   final String? subtitle;
+  final String? counts;
   final VoidCallback onOpen;
   final Widget? menu;
   final void Function(TapUpDetails details)? onSecondaryTapUp;
@@ -536,6 +572,7 @@ class VaultFolderGridTile extends StatelessWidget {
     this.searchTitle,
     required this.name,
     this.subtitle,
+    this.counts,
     required this.onOpen,
     this.menu,
     this.onSecondaryTapUp,
@@ -656,6 +693,7 @@ class VaultFolderGridTile extends StatelessWidget {
                           height: 1.2,
                         ),
                       ),
+                      if (counts != null) _FolderCounts(counts!),
                       if (subtitle != null && subtitle!.isNotEmpty) ...[
                         const SizedBox(height: 2),
                         Text(
@@ -724,6 +762,7 @@ class VaultFolderGridTile extends StatelessWidget {
                         fontWeight: FontWeight.w600,
                       ),
                     ),
+                    if (counts != null) _FolderCounts(counts!),
                     if (subtitle != null && subtitle!.isNotEmpty) ...[
                       const SizedBox(height: 2),
                       Text(

@@ -130,6 +130,59 @@ void main() {
     );
   }
 
+  test('manual lock prevents remembered keys reloading during storage cleanup', () async {
+    final started = Completer<void>();
+    final resume = Completer<void>();
+    var delayNext = false;
+    final keys = TvencKeyService(
+      storage: AppSecureStorage(supportDirectory: () async {
+        if (delayNext) {
+          delayNext = false;
+          started.complete();
+          await resume.future;
+        }
+        return tempDir;
+      }),
+      accountKeyScope: 'delayed-lock',
+      defaultPolicy: TvencAutoLockPolicy.never,
+      pbkdf2Iterations: 2000,
+    );
+    addTearDown(keys.dispose);
+    final record = await createEncryptedVideoRecord(90);
+    final thumbs = OfflineThumbnailService(
+      thumbRootDir: thumbDir.path,
+      keyService: keys,
+      frameCapturer: (_) async => _kSampleJpeg,
+    );
+    addTearDown(thumbs.dispose);
+    await keys.savePassphrase(passphrase, primaryChatId: chatId);
+    expect(await thumbs.requestThumbnail(record), isNotNull);
+    final file = await File(record.offlinePath).open();
+    final TvencHeader header;
+    try {
+      header = await TvencCipher.readHeader(file);
+    } finally {
+      await file.close();
+    }
+    delayNext = true;
+    final locking = keys.lockDevice();
+    await started.future;
+    try {
+      expect(await keys.tryResolveFileKeyForHeader(header) != null, isFalse);
+      expect(await keys.tryResolveMasterSecretForChat(chatId) != null, isFalse);
+      expect(await keys.isUnlocked(), isFalse);
+      expect(thumbs.isVaultUnlocked, isFalse);
+      expect(thumbs.getCachedBytes(record, isVaultUnlocked: true), isNull);
+    } finally {
+      resume.complete();
+      await locking;
+    }
+    expect(await keys.isUnlocked(), isFalse);
+    expect(await thumbs.requestThumbnail(record), isNull);
+    await keys.savePassphrase(passphrase, primaryChatId: chatId);
+    expect(await keys.isUnlocked(), isTrue);
+  });
+
   test(
     'encrypted video thumbnail requires unlock, writes encrypted .tvthumb (no raw JPEG), wipes RAM on lock, and re-decrypts without recapturing',
     () async {

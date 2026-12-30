@@ -7,6 +7,19 @@ import 'package:televault/services/index_db.dart';
 
 import 'helpers/test_db.dart';
 
+class _UnreadableFolderDb extends Fake implements IndexDb {
+  _UnreadableFolderDb(this.db);
+  final IndexDb db;
+
+  @override
+  Future<List<VaultEntry>> getAll() => db.getAll();
+
+  @override
+  Future<String?> getLastVaultFolder(int chatId) async {
+    throw Exception('Cannot read saved folder');
+  }
+}
+
 void main() {
   late IndexDb db;
   late VaultProvider p;
@@ -20,13 +33,65 @@ void main() {
         sha256: 'h', mtime: DateTime.utc(2026)));
     await db.upsert(VaultEntry(messageId: 2, path: '/b.txt', size: 1,
         sha256: 'h2', mtime: DateTime.utc(2026)));
-    p = VaultProvider(db);
+    p = VaultProvider(db, activeChatId: -100);
     await p.refresh();
   });
 
   tearDown(() async {
     await db.close();
     await deleteTestDb(dbPath);
+  });
+
+  Future<void> restart() async {
+    p.dispose();
+    await db.close();
+    db = await IndexDb.open(databaseFactoryFfi, dbPath);
+    p = VaultProvider(db, activeChatId: -100);
+    await p.refresh();
+  }
+
+  test('reopens a nested folder with its listing and remembers going up', () async {
+    await db.upsert(VaultEntry(messageId: 3, path: '/docs/sub/c.txt', size: 1,
+        sha256: 'h3', mtime: DateTime.utc(2026)));
+    await p.openFolder('docs');
+    await p.openFolder('sub');
+    await restart();
+    expect(p.breadcrumbs, ['/', 'docs', 'sub']);
+    expect(p.listing.files.single.name, 'c.txt');
+    await p.goUp();
+    await restart();
+    expect(p.currentFolder, '/docs/');
+    await p.goUp();
+    await restart();
+    expect(p.currentFolder, '/');
+  });
+
+  test('direct navigation is saved per chat and ignores missing folders', () async {
+    await p.goTo('/docs/');
+    final other = VaultProvider(db, activeChatId: -200);
+    await other.refresh();
+    expect(other.currentFolder, '/');
+    other.dispose();
+    await restart();
+    expect(p.currentFolder, '/docs/');
+    await p.goTo('/gone/');
+    await restart();
+    expect(p.currentFolder, '/');
+  });
+
+  test('unreadable folder preference still shows root entries', () async {
+    final provider = VaultProvider(_UnreadableFolderDb(db), activeChatId: -100);
+    addTearDown(provider.dispose);
+    await provider.refresh();
+    expect(provider.currentFolder, '/');
+    expect(provider.listing.files.single.name, 'b.txt');
+  });
+
+  test('visiting trash preserves the last My Vault folder', () async {
+    await p.goTo('/docs/');
+    await p.goTo('/Rác/');
+    await restart();
+    expect(p.currentFolder, '/docs/');
   });
 
   test('starts at root with folders and files', () {

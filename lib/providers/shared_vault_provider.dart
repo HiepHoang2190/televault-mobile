@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 
 import '../models/vault_entry.dart';
 import '../models/vault_tree.dart';
+import '../utils/cover_picker.dart';
 import '../services/index_db.dart';
 import '../services/shared_vault_manager.dart';
 import '../services/telegram/channel_service.dart';
@@ -19,6 +20,9 @@ class SharedVaultProvider extends ChangeNotifier {
   List<String> _folders = [];
   List<VaultEntry> _files = [];
   List<VaultEntry> _allEntries = const [];
+  Map<String, FolderCoverMeta>? _covers;
+  Map<String, FolderCoverMeta> get gridCovers =>
+      _covers ??= computeSubfolderCovers(_allEntries, _currentFolder);
   Map<String, FolderStats> _folderStats = const {};
   bool _loading = false;
   bool _scanning = false;
@@ -158,6 +162,7 @@ class SharedVaultProvider extends ChangeNotifier {
     _currentFolder = '/';
     _folders = [];
     _files = [];
+    _covers = null;
     _allEntries = const [];
     _folderStats = const {};
     _error = null;
@@ -171,6 +176,7 @@ class SharedVaultProvider extends ChangeNotifier {
     _currentFolder = '/';
     _folders = [];
     _files = [];
+    _covers = null;
     _allEntries = const [];
     _folderStats = const {};
     _error = null;
@@ -179,6 +185,7 @@ class SharedVaultProvider extends ChangeNotifier {
 
   Future<void> goTo(String folder) async {
     if (_currentFolder == folder) return;
+    _covers = null;
     _currentFolder = folder;
     _error = null;
     notifyListeners();
@@ -215,6 +222,7 @@ class SharedVaultProvider extends ChangeNotifier {
     if (gen != _loadGeneration || _activeVaultId != id || _disposed) return;
     _folders = listing.folders;
     _files = listing.files;
+    _covers = null;
     _allEntries = allEntries;
     _folderStats = computeSubfolderStats(allEntries, folder);
   }

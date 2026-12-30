@@ -635,6 +635,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
                 final story = stories[i];
                 return VaultFolderListRow(
                   name: story.name,
+                  counts: folderItemCount(story, s),
                   subtitle: story.subtext.isNotEmpty ? story.subtext : null,
                   mtime: story.mtime,
                   size: story.size,
@@ -655,9 +656,6 @@ class _BrowserScreenState extends State<BrowserScreen> {
     if (listing.folders.isEmpty && listing.files.isEmpty) {
       return _emptyBody(context, vp, ui, s);
     }
-    final folderStats = listing.folders.isEmpty
-        ? const <String, FolderStats>{}
-        : computeSubfolderStats(vp.allEntries, vp.currentFolder);
     final defaultDate = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
     final totalCount = listing.folders.length + listing.files.length;
 
@@ -675,9 +673,10 @@ class _BrowserScreenState extends State<BrowserScreen> {
               if (i < listing.folders.length) {
                 final name = listing.folders[i];
                 final folderPath = '${vp.currentFolder}$name/';
-                final stats = folderStats[name];
+                final stats = vp.folderStats[name];
                 return VaultFolderListRow(
                   name: name,
+                  counts: folderItemCount(stats, s),
                   mtime: stats?.mtime ?? defaultDate,
                   size: stats?.size ?? 0,
                   onOpen: () {
@@ -705,6 +704,21 @@ class _BrowserScreenState extends State<BrowserScreen> {
   }
 
   Widget _gridBody(BuildContext context, VaultProvider vp, DriveUiProvider ui) {
+    final covers = vp.gridCovers;
+    return FutureBuilder<Map<String, FolderCoverMeta>>(
+      key: ObjectKey(covers),
+      future: covers,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState != ConnectionState.done) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        return _gridContent(context, vp, ui, snapshot.data ?? const {});
+      },
+    );
+  }
+
+  Widget _gridContent(BuildContext context, VaultProvider vp, DriveUiProvider ui,
+      Map<String, FolderCoverMeta> covers) {
     final s = context.watch<AppSettingsProvider>().labels;
     final compact = AppBreakpoints.isCompact(context);
     final hPad = AppBreakpoints.horizontalInset(context);
@@ -720,7 +734,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
       if (stories.isEmpty) {
         return _emptyBody(context, vp, ui, s);
       }
-      final storyCovers = computeStoryCovers(vp.allEntries, stories);
+      final storyCovers = covers;
       final hasCovers = storyCovers.values.any((m) => m.hasCover || m.hasFormats);
       final gridDelegate = SliverGridDelegateWithMaxCrossAxisExtent(
         maxCrossAxisExtent: compact ? 176.0 : 180.0,
@@ -746,6 +760,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
                 final meta = storyCovers[story.path];
                 return VaultFolderGridTile(
                   name: story.name,
+                  counts: folderItemCount(story, s),
                   subtitle: story.subtext.isNotEmpty ? story.subtext : null,
                   chatId: activeChatId,
                   coverMessageId: meta?.coverMessageId,
@@ -769,9 +784,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
     if (listing.folders.isEmpty && listing.files.isEmpty) {
       return _emptyBody(context, vp, ui, s);
     }
-    final subfolderCovers = listing.folders.isEmpty
-        ? const <String, FolderCoverMeta>{}
-        : computeSubfolderCovers(vp.allEntries, vp.currentFolder);
+    final subfolderCovers = covers;
     final hasCovers = subfolderCovers.values.any((m) => m.hasCover || m.hasFormats);
     final gridDelegate = SliverGridDelegateWithMaxCrossAxisExtent(
       maxCrossAxisExtent: compact ? 176.0 : 180.0,
@@ -800,6 +813,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
                 final meta = subfolderCovers[name];
                 return VaultFolderGridTile(
                   name: name,
+                  counts: folderItemCount(vp.folderStats[name], s),
                   chatId: activeChatId,
                   coverMessageId: meta?.coverMessageId,
                   coverLocalPath: meta?.coverLocalPath,
@@ -978,7 +992,9 @@ class _BrowserScreenState extends State<BrowserScreen> {
               VaultContextMenuRegion(
                 enabled: !isTrashOrInTrash(vp.currentFolder),
                 onAction: _onContextAction,
-                child: viewMode == VaultViewMode.list
+                child: vp.loadingListing
+                    ? const Center(child: CircularProgressIndicator())
+                    : viewMode == VaultViewMode.list
                     ? _listBody(context, vp, ui)
                     : _gridBody(context, vp, ui),
               ),

@@ -60,30 +60,8 @@ final RegExp _kCoverHintRe = RegExp(
 
 const int kMaxCoverSourceBytes = 20 * 1024 * 1024;
 
-final RegExp _kBareFormatDirRe = RegExp(
-  r'^(?:cbz|cbr|cb7|mobi|epub|pdf|azw3?|kfx|raws?|zip|rar|7z|jpg|png|webp|images?|covers?)$',
-  caseSensitive: false,
-);
-
-final RegExp _kPureNumericDirRe = RegExp(
-  r'^\d+(?:\.\d+)?(?:\s*[-–~]\s*\d+(?:\.\d+)?)?$',
-);
-
-final RegExp _kWrapperKeywordRe = RegExp(
-  r'^(?:sub|subfolder|part|phan|pt|ch|chap|chapter|chuong|hoi|vol|volume|tap|quyen|cuon|book|season|ss|box|arc|act|extra|bonus|omake|oneshot|one\s+shot|side\s+story|gaiden|ngoai\s+truyen|phu\s+luc|tron\s+bo|tong\s+hop|full|complete|ban\s+(?:dep|dich|mau|goc|scan|pdf|cbz|mobi|epub|raw|hd|upscale|dong\s+gop))\b',
-);
-
-final RegExp _kShortPrefixRe = RegExp(r'^[spctv]\s*\d+(?:\b|$)');
 final RegExp _kBracketSuffixRe = RegExp(r'\s*[([]\s*[^)\]]*\s*[)\]]\s*');
 final RegExp _kNonAlnumRe = RegExp(r'[^\p{L}\p{N}]+', unicode: true);
-final RegExp _kFormatTagInBracketsRe = RegExp(
-  r'[([]\s*[^)\]]*(?:cbz|cbr|cb7|mobi|epub|pdf|azw3?|raw|zip|rar|7z|full|hd|mau|scan)[^)\]]*[)\]]',
-  caseSensitive: false,
-);
-final RegExp _kFormatWordRe = RegExp(
-  r'\b(?:cbz|cbr|cb7|mobi|epub|pdf|azw3?|raw|zip|rar|7z|vol|tap|chap|phan|season)\b',
-  caseSensitive: false,
-);
 final RegExp _kDigitChunkRe = RegExp(r'\d+|\D+');
 
 class FolderCoverMeta {
@@ -182,28 +160,7 @@ List<String> sortVolumeFormats(Iterable<String> formats, {int maxCount = 3}) {
 bool isCoverWrapperSubfolder(String subfolderName, [String parentFolderName = '']) {
   final raw = subfolderName.trim();
   if (raw.isEmpty || _isHiddenOrMetadataSegment(raw)) return false;
-  if (_kPureNumericDirRe.hasMatch(raw)) return true;
-  if (_kBareFormatDirRe.hasMatch(raw)) return true;
-
-  final norm = _normalizeComparable(raw);
-  if (norm.isEmpty) return false;
-  if (_kWrapperKeywordRe.hasMatch(norm)) return true;
-  if (_kShortPrefixRe.hasMatch(norm)) return true;
-
-  if (parentFolderName.isNotEmpty) {
-    final parentNorm = _normalizeComparable(parentFolderName);
-    if (parentNorm.length >= 2) {
-      if (norm == parentNorm) return true;
-      final startsWithParent =
-          raw.toLowerCase().startsWith(parentFolderName.trim().toLowerCase()) ||
-              norm.startsWith('$parentNorm ');
-      if (startsWithParent &&
-          (_kFormatTagInBracketsRe.hasMatch(raw) || _kFormatWordRe.hasMatch(norm))) {
-        return true;
-      }
-    }
-  }
-  return false;
+  return isSubfolderOrFormat(raw, parentFolderName);
 }
 
 bool isEligibleCoverEntry(VaultEntry entry) {
@@ -217,14 +174,16 @@ bool isEligibleCoverEntry(VaultEntry entry) {
 _CoverScore? _scoreCoverCandidate(String relativePath, String folderName) {
   if (relativePath.isEmpty || relativePath.endsWith('/')) return null;
   final segments = relativePath.split('/');
-  if (segments.isEmpty || segments.length > 2) return null;
   for (final seg in segments) {
     if (_isHiddenOrMetadataSegment(seg)) return null;
   }
   final fileName = segments.last;
   if (!isCoverImageFile(fileName)) return null;
-  if (segments.length == 2 && !isCoverWrapperSubfolder(segments.first, folderName)) {
-    return null;
+  // Only descend through recognized wrappers, never through another title.
+  var parent = folderName;
+  for (final folder in segments.take(segments.length - 1)) {
+    if (!isCoverWrapperSubfolder(folder, parent)) return null;
+    parent = folder;
   }
 
   final stem = _splitFileNameAndExt(fileName).stem;
@@ -256,6 +215,7 @@ FolderCoverMeta? pickFolderCoverAndFormats(
   List<VaultEntry> entries,
   String folderPath, {
   String? folderName,
+  bool recursiveFormats = false,
 }) {
   if (entries.isEmpty || folderPath.isEmpty) return null;
   final normFolder = folderPath.endsWith('/') ? folderPath : '$folderPath/';
@@ -266,23 +226,31 @@ FolderCoverMeta? pickFolderCoverAndFormats(
   VaultEntry? bestEntry;
   _CoverScore? bestScore;
   final formats = <String>{};
+  final wrappers = <String, bool>{};
 
   for (final entry in entries) {
     if (entry.isDir || isArchivedVersionPath(entry.path)) continue;
     if (!entry.path.startsWith(normFolder) || entry.path == normFolder) continue;
-    final rel = entry.path.substring(normFolder.length);
-
-    final fmt = extractVolumeFormat(entry.name);
-    if (fmt != null) {
-      final segs = rel.split('/');
-      if (segs.length == 1 ||
-          (segs.length == 2 && isCoverWrapperSubfolder(segs.first, effectiveName))) {
-        formats.add(fmt);
+    final name = entry.name;
+    if (_isHiddenOrMetadataSegment(name)) continue;
+    final ext = _splitFileNameAndExt(name).ext;
+    if (_kVolumeFormatSet.contains(ext)) {
+      if (recursiveFormats || entry.path.lastIndexOf('/') < normFolder.length) {
+        formats.add(ext);
+      } else {
+        final slash = entry.path.indexOf('/', normFolder.length);
+        if (slash == entry.path.lastIndexOf('/')) {
+          final child = entry.path.substring(normFolder.length, slash);
+          if (wrappers.putIfAbsent(child, () => isCoverWrapperSubfolder(child, effectiveName))) {
+            formats.add(ext);
+          }
+        }
       }
+      continue;
     }
 
-    if (!isEligibleCoverEntry(entry)) continue;
-    final score = _scoreCoverCandidate(rel, effectiveName);
+    if (!kCoverImageExtensions.contains(ext) || !isEligibleCoverEntry(entry)) continue;
+    final score = _scoreCoverCandidate(entry.path.substring(normFolder.length), effectiveName);
     if (score == null) continue;
     if (bestScore == null || _compareScores(score, bestScore) < 0) {
       bestScore = score;
@@ -304,17 +272,13 @@ Map<String, FolderCoverMeta> computeSubfolderCovers(
   String currentFolder,
 ) {
   final bySubfolder = <String, List<VaultEntry>>{};
-  for (final e in all) {
-    if (e.isDir || isArchivedVersionPath(e.path)) continue;
-    if (!e.path.startsWith(currentFolder) || e.path == currentFolder) continue;
+  currentFolder = canonicalVaultPath(currentFolder);
+  for (final e in uniqueFolderEntries(all, currentFolder)) {
+    if (e.isDir) continue;
     final rest = e.path.substring(currentFolder.length);
     final slash = rest.indexOf('/');
     if (slash == -1) continue;
     final subName = rest.substring(0, slash);
-    if (currentFolder == '/' &&
-        (subName == kTrashFolderName || subName == kVersionArchiveRootName)) {
-      continue;
-    }
     bySubfolder.putIfAbsent(subName, () => []).add(e);
   }
 
@@ -389,12 +353,13 @@ Map<String, FolderCoverMeta> computeStoryCovers(
   List<StoryFolder> stories,
 ) {
   final byStory = <String, List<VaultEntry>>{};
-  final storyPaths = {for (final s in stories) s.path: s.name};
-  for (final e in all) {
-    if (e.isDir || isInTrash(e.path) || isArchivedVersionPath(e.path)) continue;
-    final story = extractStoryFolder(e.path);
-    if (story != null && storyPaths.containsKey(story.path)) {
-      byStory.putIfAbsent(story.path, () => []).add(e);
+  final storyPaths = {for (final s in stories) s.path};
+  for (final e in uniqueFolderEntries(all, '/')) {
+    if (e.isDir) continue;
+    for (final path in folderPrefixes(e.path)) {
+      if (storyPaths.contains(path)) {
+        byStory.putIfAbsent(path, () => []).add(e);
+      }
     }
   }
   final result = <String, FolderCoverMeta>{};
@@ -403,6 +368,7 @@ Map<String, FolderCoverMeta> computeStoryCovers(
       byStory[s.path] ?? const [],
       s.path,
       folderName: s.name,
+      recursiveFormats: true,
     );
     if (meta != null) result[s.path] = meta;
   }
