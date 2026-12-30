@@ -501,6 +501,8 @@ final class AppSearchCapsule extends StatelessWidget {
     this.onChanged,
     this.onSubmitted,
     this.onCleared,
+    this.onTap,
+    this.leading,
     this.trailing,
   });
 
@@ -512,6 +514,8 @@ final class AppSearchCapsule extends StatelessWidget {
   final ValueChanged<String>? onChanged;
   final ValueChanged<String>? onSubmitted;
   final VoidCallback? onCleared;
+  final VoidCallback? onTap;
+  final Widget? leading;
   final Widget? trailing;
 
   @override
@@ -529,42 +533,50 @@ final class AppSearchCapsule extends StatelessWidget {
         final bool hasQuery = controller.text.isNotEmpty;
         return DecoratedBox(
           decoration: BoxDecoration(
-            color: cs.surfaceContainerLow,
+            color: leading == null ? cs.surfaceContainerLow : cs.surfaceContainer,
             borderRadius: BorderRadius.circular(24),
             border: focused
-                ? Border.all(color: cs.primary, width: 1.5)
+                ? Border.all(color: cs.primary, width: leading == null ? 1.5 : 1)
                 : null,
           ),
           child: ConstrainedBox(
             constraints: BoxConstraints(minHeight: minHeight),
             child: Padding(
               padding: EdgeInsets.fromLTRB(
-                14,
+                leading == null ? 14 : 4,
                 4,
                 trailing != null ? 5 : (hasQuery ? 4 : 14),
                 4,
               ),
               child: Row(
                 children: <Widget>[
+                  if (leading != null) leading!,
                   Expanded(
                     child: GestureDetector(
                       behavior: HitTestBehavior.opaque,
-                      onTap: focusNode.requestFocus,
+                      onTap: () {
+                        onTap?.call();
+                        focusNode.requestFocus();
+                      },
                       child: Padding(
                         padding: const EdgeInsets.symmetric(vertical: 4),
                         child: Row(
                           children: <Widget>[
-                            Icon(
-                              Icons.search_rounded,
-                              size: 19,
-                              color: focused ? cs.primary : cs.onSurfaceVariant,
-                            ),
-                            const SizedBox(width: 8),
+                            if (leading == null) ...[
+                              Icon(
+                                Icons.search_rounded,
+                                size: 19,
+                                color: focused ? cs.primary : cs.onSurfaceVariant,
+                              ),
+                              const SizedBox(width: 8),
+                            ] else
+                              const SizedBox(width: 4),
                             Expanded(
                               child: TextField(
                                 key: fieldKey,
                                 controller: controller,
                                 focusNode: focusNode,
+                                onTap: onTap,
                                 onChanged: onChanged,
                                 onSubmitted: onSubmitted,
                                 textInputAction: TextInputAction.search,
@@ -602,8 +614,11 @@ final class AppSearchCapsule extends StatelessWidget {
                       ),
                       onPressed: () {
                         controller.clear();
-                        onChanged?.call('');
-                        onCleared?.call();
+                        if (onCleared != null) {
+                          onCleared!();
+                        } else {
+                          onChanged?.call('');
+                        }
                       },
                       icon: Icon(
                         Icons.close_rounded,

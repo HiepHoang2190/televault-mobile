@@ -6,6 +6,8 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:televault/models/vault_entry.dart';
+import 'package:televault/services/cover_cache_service.dart';
+import 'package:televault/services/file_export.dart';
 import 'package:televault/services/index_db.dart';
 import 'package:televault/services/telegram/channel_service.dart';
 import 'package:televault/services/transfer_service.dart';
@@ -195,6 +197,190 @@ void main() {
     final ids = (await db.getAll()).map((e) => e.messageId).toList();
     expect(ids, isNot(contains(1)));
     expect(ids, contains(2));
+  });
+
+  Future<void> waitForRequest(String type, {int count = 1}) async {
+    for (var i = 0; i < 200; i++) {
+      if (td.sent.where((r) => r['@type'] == type).length >= count) return;
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    fail('Missing request $type');
+  }
+
+  test('folder export cancellation leaves unrelated downloads alone', () async {
+    final dir = await Directory.systemTemp.createTemp('folder_cancel');
+    addTearDown(() => dir.delete(recursive: true));
+    await db.setSaveAsDirectory(dir.path);
+    await db.upsert(f(5, '/folder/a.bin'));
+    await db.upsert(f(6, '/folder/b.bin'));
+    vault.queue.pauseKind(TransferKind.download);
+    final (other, done) = vault.enqueueDownload(f(7, '/other.bin'));
+    final controller = FolderExportController(vault.queue);
+    final result = await exportVaultFolder(
+      db: db, vault: vault, folderPrefix: '/folder/',
+      controller: controller, onDownloading: (_, _) => controller.cancel(),
+    );
+    expect(result!.cancelled, 2);
+    expect(result.failed, 0);
+    expect(result.saved, 0);
+    expect(other.canCancel, isTrue);
+    vault.queue.cancel(other.id);
+    await done;
+    expect(td.sent, isEmpty);
+    expect(dir.listSync(), isEmpty);
+  });
+
+  test('cancel during export does not try to save an incomplete file', () async {
+    final dir = await Directory.systemTemp.createTemp('export_cancel');
+    addTearDown(() => dir.delete(recursive: true));
+    await db.setSaveAsDirectory(dir.path);
+    await expectLater(
+      exportVaultEntry(
+        db: db, vault: vault, entry: f(5, '/test.bin'),
+        onDownloading: (task, _) => vault.queue.cancel(task.id),
+      ),
+      throwsA(isA<TransferCancelledException>()),
+    );
+    expect(dir.listSync(), isEmpty);
+  });
+
+  test('immediate cancel before SQLite insert prevents a download', () async {
+    final (task, done) = vault.enqueueDownload(f(5, '/a.bin'));
+    vault.queue.cancel(task.id);
+    await done.timeout(const Duration(seconds: 1));
+    expect(task.status, TransferStatus.cancelled);
+    expect(td.sent, isEmpty);
+    expect(await db.transfersPending(), isEmpty);
+  });
+
+  test('a shared cover download survives file cancellation', () async {
+    final dir = await Directory.systemTemp.createTemp('cover_cancel');
+    addTearDown(() => dir.delete(recursive: true));
+    final cache = CoverCacheService(td: td, cacheRootPath: dir.path);
+    addTearDown(cache.dispose);
+    final entry = f(5, '/a.jpg');
+    await db.upsert(entry);
+    td.responses['getMessage'] = List.generate(2, (_) => {
+      'id': 5,
+      'content': {
+        '@type': 'messageDocument',
+        'document': {'document': {'id': 50, 'size': 2}, 'file_name': 'a.jpg'},
+      },
+    });
+    final cover = cache.getCoverPath(chatId: -100, messageId: 5);
+    final (task, done) = vault.enqueueDownload(entry);
+    await waitForRequest('downloadFile', count: 2);
+    vault.queue.cancel(task.id);
+    await done;
+    final source = await File('${dir.path}/source.jpg').writeAsBytes([1, 2]);
+    td.updateCtrl.add({
+      '@type': 'updateFile',
+      'file': {'id': 50, 'local': {'is_downloading_completed': true, 'path': source.path}},
+    });
+    expect(await cover, isNotNull);
+    expect(td.sent.where((r) => r['@type'] == 'cancelDownloadFile'), isEmpty);
+  });
+
+  test('a confirmed send remains indexed if cancel races the last file update', () async {
+    final dir = await Directory.systemTemp.createTemp('confirmed');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = await File('${dir.path}/test.bin').writeAsBytes([1, 2]);
+    td.responses['sendMessage'] = [
+      {'id': 31, 'sending_state': {'@type': 'messageSendingStatePending'}},
+    ];
+    final (task, done) = vault.enqueueUpload(file, '/test.bin');
+    await waitForRequest('sendMessage');
+    td.updateCtrl.add({
+      '@type': 'updateMessageSendSucceeded',
+      'old_message_id': 31,
+      'message': {'id': 44, 'chat_id': -100},
+    });
+    await Future<void>.delayed(Duration.zero);
+    vault.queue.cancel(task.id);
+    await done.timeout(const Duration(seconds: 1));
+    expect(task.status, TransferStatus.done);
+    expect((await db.getAll()).single.messageId, 44);
+    expect(td.sent.where((r) => r['@type'] == 'deleteMessages'), isEmpty);
+  });
+
+  test('only the last user of a shared TDLib file stops its download', () async {
+    vault.queue.maxConcurrent = 2;
+    final entry = f(5, '/a.bin');
+    await db.upsert(entry);
+    td.responses['getMessage'] = List.generate(2, (_) => {
+      'id': 5,
+      'content': {
+        '@type': 'messageDocument',
+        'document': {'document': {'id': 50}},
+      },
+    });
+    final (a, first) = vault.enqueueDownload(entry);
+    final (b, second) = vault.enqueueDownload(entry);
+    await waitForRequest('downloadFile', count: 2);
+    vault.queue.cancel(a.id);
+    await first;
+    expect(b.status, TransferStatus.running);
+    expect(td.sent.where((r) => r['@type'] == 'cancelDownloadFile'), isEmpty);
+    vault.queue.cancel(b.id);
+    await second;
+    await waitForRequest('cancelDownloadFile');
+    expect(td.sent.where((r) => r['@type'] == 'cancelDownloadFile'), hasLength(1));
+  });
+
+  test('cancel download stops TDLib and discards pending record', () async {
+    final entry = f(5, '/a.bin');
+    await db.upsert(entry);
+    td.responses['getMessage'] = [
+      {
+        'id': 5,
+        'content': {
+          '@type': 'messageDocument',
+          'document': {'document': {'id': 50}},
+        },
+      },
+    ];
+    final (task, done) = vault.enqueueDownload(entry);
+    await waitForRequest('downloadFile');
+    vault.queue.cancel(task.id);
+    expect(task.status, TransferStatus.cancelled);
+    await done.timeout(const Duration(seconds: 1));
+    await waitForRequest('cancelDownloadFile');
+    final req = td.sent.singleWhere((r) => r['@type'] == 'cancelDownloadFile');
+    expect(req['file_id'], 50);
+    expect(req['only_if_pending'], false);
+    expect(td.updateCtrl.hasListener, isFalse);
+    expect(await db.transfersPending(), isEmpty);
+    expect(await vault.readLocalPath(5), isNull);
+  });
+
+  test('cancel upload withdraws only the pending send and preserves the source', () async {
+    final dir = await Directory.systemTemp.createTemp('transfer_test');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = await File('${dir.path}/test.bin').writeAsBytes([1, 2]);
+    td.responses['sendMessage'] = [
+      {'id': 31, 'sending_state': {'@type': 'messageSendingStatePending'}},
+    ];
+    final (task, done) = vault.enqueueUpload(file, '/test.bin');
+    await waitForRequest('sendMessage');
+    vault.queue.cancelKind(TransferKind.upload);
+    expect(task.status, TransferStatus.cancelled);
+    await done.timeout(const Duration(seconds: 1));
+    await waitForRequest('deleteMessages');
+    final req = td.sent.singleWhere((r) => r['@type'] == 'deleteMessages');
+    expect(req['message_ids'], [31]);
+    expect(req['chat_id'], -100);
+    expect(td.updateCtrl.hasListener, isFalse);
+    expect(await file.readAsBytes(), [1, 2]);
+    expect(await db.transfersPending(), isEmpty);
+  });
+
+  test('legacy cancelled downloads never restore', () async {
+    await db.upsert(f(5, '/a.bin'));
+    final id = await db.transferAdd(kind: TransferKind.download, label: 'a', messageId: 5);
+    await db.transferUpdate(id, status: 'cancelled');
+    await vault.restorePendingTransfers(autoStart: false);
+    expect(vault.queue.tasks, isEmpty);
+    expect(await db.transfersPending(), isEmpty);
   });
 
   test('enqueueDownload skips downloadFile when getFile already complete', () async {
@@ -459,13 +645,16 @@ void main() {
       },
     ];
 
+    final published = File('${tmpDir.path}/televault_assembled_-100_300_corrupt.bin');
+    await published.writeAsBytes([9, 8, 7]);
     final (task, done) = singleTryVault.enqueueDownload((await db.getAll()).single);
     await done;
 
     expect(task.status, TransferStatus.failed);
     expect(await singleTryVault.readLocalPath(300), isNull);
     final leftoverAssembled = tmpDir.listSync().where((e) => e.path.contains('televault_assembled_'));
-    expect(leftoverAssembled, isEmpty);
+    expect(leftoverAssembled.map((f) => f.path), [published.path]);
+    expect(await published.readAsBytes(), [9, 8, 7]);
   });
 
   test('multiple VaultService instances sharing TransferQueue keep independent transfer persistence', () async {

@@ -7,21 +7,22 @@ import '../providers/session_provider.dart';
 import '../providers/shared_vault_provider.dart';
 import '../providers/vault_provider.dart';
 import '../screens/transfers_screen.dart';
+import '../services/telegram/channel_service.dart';
 import '../services/transfer_service.dart';
 import '../utils/search_history.dart';
 import '../utils/trash.dart';
 import 'app_ui_components.dart';
-import 'browse_scope_dropdown.dart';
+import 'vault_search_history.dart';
 
-/// Unified Crawler Mobile-style 2-tier borderless top header:
-/// - Row 1: Menu button + contextual pill (`BrowseScopeDropdown` on My Vault,
-///   section pill on other tabs) + compact utility actions (Fetch covers, Sync,
-///   View toggle, contextual actions).
-/// - Row 2 (browsing tabs & active search): Borderless full-width search
-///   capsule with inline trailing `Chỉ tên thư mục` toggle pill matching Desktop.
+enum _VaultAction { covers, rescan }
+
+/// Vault selection and contextual actions above the search field.
 class DriveTopBar extends StatefulWidget {
+  final List<SharedVaultInfo> ownedVaults;
+  final ValueChanged<int>? onSelectOwnedVault;
   final bool showMenuButton;
   final VoidCallback? onMenuPressed;
+  final VoidCallback? onCloseSearch;
   final bool showCompactMenuButton;
   final VoidCallback? onCompactMenuPressed;
   final VoidCallback? onRescanPressed;
@@ -30,8 +31,11 @@ class DriveTopBar extends StatefulWidget {
 
   const DriveTopBar({
     super.key,
+    this.ownedVaults = const [],
+    this.onSelectOwnedVault,
     this.showMenuButton = false,
     this.onMenuPressed,
+    this.onCloseSearch,
     this.showCompactMenuButton = false,
     this.onCompactMenuPressed,
     this.onRescanPressed,
@@ -62,6 +66,13 @@ class _DriveTopBarState extends State<DriveTopBar> {
 
   void _onFocusChange() {
     if (_focusNode.hasFocus) {
+      final ui = context.read<DriveUiProvider>();
+      final vp = context.read<VaultProvider?>();
+      if (ui.section == DriveSection.vault && vp != null &&
+          !isTrashOrInTrash(vp.currentFolder)) {
+        ui.openSearch();
+        return;
+      }
       _loadSearchHistory();
     }
     if (mounted) setState(() {});
@@ -139,11 +150,45 @@ class _DriveTopBarState extends State<DriveTopBar> {
     Map<String, String> s,
     bool inTrash,
   ) {
-    if (ui.section == DriveSection.vault &&
-        vp != null &&
-        !inTrash &&
-        !ui.isSearching) {
-      return const BrowseScopeDropdown(compactOverride: false);
+    if (ui.section == DriveSection.vault && !inTrash && vp != null &&
+        widget.ownedVaults.isNotEmpty && widget.onSelectOwnedVault != null) {
+      final activeId = vp.activeChatId;
+      final active = widget.ownedVaults
+          .where((v) => v.chatId == activeId)
+          .firstOrNull;
+      final title = s['vault_my_vaults_section']!;
+      return Tooltip(
+        message: title,
+        child: Semantics(
+          button: true,
+          child: InkWell(
+            key: const ValueKey('header-vault-picker'),
+            borderRadius: BorderRadius.circular(20),
+            onTap: () => showAppOptionsSheet<int>(
+              context,
+              title: title,
+              options: [
+                for (final vault in widget.ownedVaults)
+                  AppSheetOption<int>(
+                    optionKey: ValueKey('header-vault-${vault.chatId}'),
+                    value: vault.chatId,
+                    label: vault.title,
+                    icon: Icons.cloud_outlined,
+                    selected: vault.chatId == activeId,
+                  ),
+              ],
+              onSelected: (id) {
+                if (id != vp.activeChatId) widget.onSelectOwnedVault?.call(id);
+              },
+            ),
+            child: _HeaderSectionPill(
+              icon: Icons.cloud_outlined,
+              label: active?.title ?? vp.activeVaultTitle,
+              dropdown: true,
+            ),
+          ),
+        ),
+      );
     }
     final (IconData icon, String label) = switch (ui.section) {
       DriveSection.vault when inTrash => (
@@ -202,7 +247,7 @@ class _DriveTopBarState extends State<DriveTopBar> {
     if (_controller.text != ui.searchQuery) {
       final targetQuery = ui.searchQuery;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || _controller.text == targetQuery) return;
+        if (!mounted || ui.searchQuery != targetQuery || _controller.text == targetQuery) return;
         _controller.value = TextEditingValue(
           text: targetQuery,
           selection: TextSelection.collapsed(offset: targetQuery.length),
@@ -217,11 +262,10 @@ class _DriveTopBarState extends State<DriveTopBar> {
 
     final showRescanBtn = ui.section == DriveSection.vault &&
         !inTrash &&
-        !ui.isSearching &&
         widget.onRescanPressed != null;
 
     final showPrefetchCoversBtn = widget.onPrefetchCoversPressed != null &&
-        ((ui.section == DriveSection.vault && !inTrash && !ui.isSearching) ||
+        ((ui.section == DriveSection.vault && !inTrash) ||
             (ui.section == DriveSection.sharedVaults &&
                 sv?.activeVaultId != null &&
                 !ui.isSearching));
@@ -333,7 +377,7 @@ class _DriveTopBarState extends State<DriveTopBar> {
                               settings,
                             ),
                           ),
-                        if (showPrefetchCoversBtn)
+                        if (showPrefetchCoversBtn && ui.section == DriveSection.sharedVaults)
                           IconButton(
                             key: const ValueKey<String>(
                                 'header-prefetch-covers-btn'),
@@ -357,14 +401,6 @@ class _DriveTopBarState extends State<DriveTopBar> {
                                     size: 20,
                                   ),
                           ),
-                        if (showRescanBtn)
-                          IconButton(
-                            key: const ValueKey<String>('header-rescan-btn'),
-                            style: compactIconStyle,
-                            tooltip: s['rescan_vault'] ?? 'Rescan Vault',
-                            icon: const Icon(Icons.sync_rounded, size: 20),
-                            onPressed: widget.onRescanPressed,
-                          ),
                         if (showViewToggle)
                           IconButton(
                             key: const ValueKey<String>(
@@ -381,6 +417,53 @@ class _DriveTopBarState extends State<DriveTopBar> {
                             ),
                             onPressed: ui.toggleViewMode,
                           ),
+                        if (ui.section == DriveSection.vault &&
+                            (showPrefetchCoversBtn || showRescanBtn))
+                          PopupMenuButton<_VaultAction>(
+                            key: const ValueKey('header-vault-actions'),
+                            tooltip: s['vault_more_actions'],
+                            position: PopupMenuPosition.under,
+                            borderRadius: BorderRadius.circular(18),
+                            onSelected: (action) {
+                              switch (action) {
+                                case _VaultAction.covers:
+                                  widget.onPrefetchCoversPressed?.call();
+                                case _VaultAction.rescan:
+                                  widget.onRescanPressed?.call();
+                              }
+                            },
+                            itemBuilder: (_) => [
+                              if (showPrefetchCoversBtn)
+                                PopupMenuItem(
+                                  key: const ValueKey('header-prefetch-covers-btn'),
+                                  value: _VaultAction.covers,
+                                  enabled: !widget.prefetchCoversRunning,
+                                  child: Row(
+                                    children: [
+                                      const Icon(Icons.photo_library_outlined, size: 19),
+                                      const SizedBox(width: 12),
+                                      Flexible(child: Text(s['cover_prefetch_button']!)),
+                                    ],
+                                  ),
+                                ),
+                              if (showRescanBtn)
+                                PopupMenuItem(
+                                  key: const ValueKey('header-rescan-btn'),
+                                  value: _VaultAction.rescan,
+                                  child: Row(
+                                    children: [
+                                      const Icon(Icons.sync_rounded, size: 19),
+                                      const SizedBox(width: 12),
+                                      Flexible(child: Text(s['rescan_vault']!)),
+                                    ],
+                                  ),
+                                ),
+                            ],
+                            child: const SizedBox.square(
+                              dimension: 36,
+                              child: Icon(Icons.more_vert_rounded, size: 22),
+                            ),
+                          ),
                       ],
                     ),
                   ],
@@ -394,13 +477,14 @@ class _DriveTopBarState extends State<DriveTopBar> {
                   builder: (context, bx) {
                     final maxScopeWidth =
                         (bx.maxWidth * 0.44).clamp(96.0, 168.0);
-                    final showFoldersOnlyToggle = vp != null &&
+                    final vaultSearch = vp != null &&
                         ui.section == DriveSection.vault &&
                         !inTrash;
-                    final searchHint =
-                        (showFoldersOnlyToggle && ui.searchFoldersOnly)
-                            ? (s['search_folder_hint'] ?? s['search_hint']!)
-                            : s['search_hint']!;
+                    final active = ui.searchOpen;
+                    void openSearch() {
+                      ui.openSearch();
+                      if (ui.searchQuery.trim().isEmpty) _focusNode.requestFocus();
+                    }
                     return Column(
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -408,22 +492,75 @@ class _DriveTopBarState extends State<DriveTopBar> {
                         AppSearchCapsule(
                           controller: _controller,
                           focusNode: _focusNode,
-                          hintText: searchHint,
+                          hintText: s['search_hint']!,
+                          leading: vaultSearch
+                              ? IconButton(
+                                  key: ValueKey(active ? 'vault-search-back' : 'vault-search-open'),
+                                  tooltip: s[active
+                                      ? 'search_close'
+                                      : ui.searchQuery.isEmpty ? 'search_hint' : 'search_show_results'],
+                                  style: compactIconStyle,
+                                  icon: Icon(
+                                    active ? Icons.arrow_back_rounded : Icons.search_rounded,
+                                    size: 20,
+                                  ),
+                                  onPressed: active ? widget.onCloseSearch ?? ui.closeSearch : openSearch,
+                                )
+                              : null,
+                          onTap: vaultSearch ? ui.openSearch : null,
                           clearTooltip:
                               s['search_clear_tooltip'] ?? s['deselect_tooltip'],
-                          onChanged: ui.setSearchQuery,
-                          onSubmitted: (q) => _saveSearchTerm(q),
-                          onCleared: ui.clearSearch,
-                          trailing: showFoldersOnlyToggle
-                              ? _FolderSearchTogglePill(
+                          onChanged: (value) {
+                            if (!vaultSearch && value.trim().isEmpty) {
+                              ui.clearSearch();
+                            } else {
+                              ui.setSearchQuery(value);
+                            }
+                          },
+                          onSubmitted: (q) {
+                            if (vaultSearch) {
+                              rememberSearch(context.read<SessionProvider>().accountDb, q);
+                              _focusNode.unfocus();
+                            } else {
+                              _saveSearchTerm(q);
+                            }
+                          },
+                          onCleared: () {
+                            if (vaultSearch && ui.searchOpen) {
+                              ui.setSearchQuery('');
+                              _focusNode.requestFocus();
+                            } else {
+                              ui.clearSearch();
+                            }
+                          },
+                          trailing: vaultSearch
+                              ? _SearchTypePill(
                                   foldersOnly: ui.searchFoldersOnly,
                                   maxWidth: maxScopeWidth,
                                   labels: s,
-                                  onTap: ui.toggleSearchFoldersOnly,
+                                  onTap: () => showAppOptionsSheet<bool>(
+                                    context,
+                                    title: s['search_by']!,
+                                    options: [
+                                      for (final folders in [true, false])
+                                        AppSheetOption(
+                                          value: folders,
+                                          label: s[folders ? 'search_folders_only' : 'search_file_names']!,
+                                          icon: folders ? Icons.folder_rounded : Icons.insert_drive_file_outlined,
+                                          selected: folders == ui.searchFoldersOnly,
+                                        ),
+                                    ],
+                                    onSelected: (folders) {
+                                      if (folders == ui.searchFoldersOnly) return;
+                                      ui.setSearchFoldersOnly(folders);
+                                      ui.openSearch();
+                                    },
+                                  ),
                                 )
                               : null,
                         ),
-                        if (_focusNode.hasFocus &&
+                        if (!vaultSearch &&
+                            _focusNode.hasFocus &&
                             ui.searchQuery.trim().isEmpty &&
                             _searchHistory.isNotEmpty)
                           Padding(
@@ -488,10 +625,12 @@ final class _HeaderSectionPill extends StatelessWidget {
   const _HeaderSectionPill({
     required this.icon,
     required this.label,
+    this.dropdown = false,
   });
 
   final IconData icon;
   final String label;
+  final bool dropdown;
 
   @override
   Widget build(BuildContext context) {
@@ -531,6 +670,10 @@ final class _HeaderSectionPill extends StatelessWidget {
                   ),
                 ),
               ),
+              if (dropdown) ...[
+                const SizedBox(width: 4),
+                Icon(Icons.keyboard_arrow_down_rounded, size: 18, color: cs.primary),
+              ],
             ],
           ),
         ),
@@ -539,8 +682,8 @@ final class _HeaderSectionPill extends StatelessWidget {
   }
 }
 
-final class _FolderSearchTogglePill extends StatelessWidget {
-  const _FolderSearchTogglePill({
+final class _SearchTypePill extends StatelessWidget {
+  const _SearchTypePill({
     required this.foldersOnly,
     required this.maxWidth,
     required this.labels,
@@ -556,71 +699,40 @@ final class _FolderSearchTogglePill extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
-    final brightness = theme.brightness;
-    final String label =
-        labels['search_folders_only'] ?? 'Folder names only';
-
-    return Semantics(
-      button: true,
-      selected: foldersOnly,
-      label: label,
-      child: Tooltip(
-        message: label,
-        excludeFromSemantics: true,
-        child: ConstrainedBox(
-          constraints: BoxConstraints(
-            maxWidth: maxWidth,
-            minHeight: 36,
-          ),
-          child: Material(
-            color: foldersOnly
-                ? AppUiTokens.softPrimaryFill(cs, brightness)
-                : cs.surfaceContainerHighest,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(18),
-              side: foldersOnly
-                  ? BorderSide(
-                      color: AppUiTokens.softPrimaryBorder(cs, brightness),
-                      width: 1,
-                    )
-                  : BorderSide.none,
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: InkWell(
-              key: const ValueKey<String>('vault_search_folders_only_pill'),
-              onTap: onTap,
-              child: ExcludeSemantics(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 7,
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        foldersOnly
-                            ? Icons.folder_rounded
-                            : Icons.folder_outlined,
-                        size: 14,
-                        color: foldersOnly ? cs.primary : cs.onSurfaceVariant,
+    final label = labels[foldersOnly ? 'search_folders_short' : 'search_files_short']!;
+    return Tooltip(
+      message: labels['search_by']!,
+      child: Material(
+        color: AppUiTokens.softPrimaryFill(cs, theme.brightness),
+        borderRadius: BorderRadius.circular(18),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          key: const ValueKey('vault_search_folders_only_pill'),
+          onTap: onTap,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: maxWidth, minHeight: 34),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(foldersOnly ? Icons.folder_rounded : Icons.insert_drive_file_outlined,
+                      size: 15, color: cs.primary),
+                  const SizedBox(width: 4),
+                  Flexible(
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                        color: cs.primary,
                       ),
-                      const SizedBox(width: 5),
-                      Flexible(
-                        child: Text(
-                          label,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.labelMedium?.copyWith(
-                            fontWeight: FontWeight.w600,
-                            fontSize: 11.5,
-                            color: foldersOnly ? cs.primary : cs.onSurface,
-                          ),
-                        ),
-                      ),
-                    ],
+                    ),
                   ),
-                ),
+                  const SizedBox(width: 3),
+                  Icon(Icons.keyboard_arrow_down_rounded, size: 15, color: cs.primary),
+                ],
               ),
             ),
           ),

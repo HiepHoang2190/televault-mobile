@@ -21,11 +21,14 @@ import 'text_prompt_dialog.dart';
 import 'vault_browser_views.dart';
 import 'vault_context_menu.dart';
 import 'vault_folder_picker.dart';
+import 'vault_search_history.dart';
+import 'vault_search_results.dart';
 
 class SearchResultsBody extends StatefulWidget {
   final String query;
   final VaultSearchScope searchScope;
   final bool foldersOnly;
+  final bool vaultSearch;
   final bool inTrash;
   final String currentFolder;
   final void Function(VaultEntry) onOpenFile;
@@ -40,6 +43,7 @@ class SearchResultsBody extends StatefulWidget {
     required this.query,
     this.searchScope = VaultSearchScope.allVault,
     this.foldersOnly = false,
+    this.vaultSearch = false,
     this.inTrash = false,
     this.currentFolder = '/',
     required this.onOpenFile,
@@ -59,6 +63,36 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
   List<FolderSearchMatch> _folders = [];
   var _loading = false;
   var _searchGen = 0;
+  SearchOrder? _sortedBy;
+  ScrollController? _scroll;
+  VaultViewMode? _scrollMode;
+
+  @override
+  void dispose() {
+    _scroll?.dispose();
+    super.dispose();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!widget.vaultSearch) return;
+    final ui = context.watch<DriveUiProvider>();
+    if (_scrollMode == ui.viewMode) return;
+    _scrollMode = ui.viewMode;
+    _scroll?.dispose();
+    final controller = ScrollController(
+      initialScrollOffset: ui.searchOffset,
+      keepScrollOffset: false,
+    );
+    controller.addListener(() {
+      if (!controller.hasClients) return;
+      final position = controller.position;
+      if (!position.hasContentDimensions) return;
+      ui.searchOffset = position.pixels.clamp(0.0, position.maxScrollExtent);
+    });
+    _scroll = controller;
+  }
 
   @override
   void initState() {
@@ -108,7 +142,7 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
         nextFiles = matched.where((e) => !e.isDir).toList();
         nextFolders = const [];
       } else if (widget.foldersOnly) {
-        final matchedFolders = await db.searchFolders(query: trimmed);
+        final matchedFolders = await db.searchFolders(query: trimmed, namesOnly: widget.vaultSearch);
         nextFiles = const [];
         nextFolders = widget.onOpenFolder == null ? const [] : matchedFolders;
       } else {
@@ -123,12 +157,13 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
                 directChildrenOnly: normalizedFolder == '/',
                 includeTrash: isTrashOrInTrash(normalizedFolder),
               )
-            : await db.search(query: trimmed);
+            : await db.search(query: trimmed, namesOnly: widget.vaultSearch);
         nextFiles = matched.where((e) => !e.isDir).toList();
         nextFolders = const [];
       }
       if (!mounted || gen != _searchGen) return;
       setState(() {
+        _sortedBy = null;
         _results = nextFiles;
         _folders = nextFolders;
         _loading = false;
@@ -171,7 +206,7 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
     return selected;
   }
 
-  void _handleFileTap(VaultEntry entry, List<VaultEntry> visibleFiles) {
+  Future<void> _handleFileTap(VaultEntry entry, List<VaultEntry> visibleFiles) async {
     final ui = context.read<DriveUiProvider>();
     if (vaultRangeSelectModifierPressed() && ui.lastSelectedMessageId != null) {
       ui.selectRange(
@@ -181,10 +216,34 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
       );
     } else if (vaultMultiSelectModifierPressed() || ui.selectedMessageIds.length > 1) {
       ui.toggleSelected(entry.messageId);
+    } else if (widget.vaultSearch && ui.selectedMessageIds.isEmpty) {
+      final s = context.read<AppSettingsProvider>();
+      rememberSearch(context.read<SessionProvider>().accountDb, widget.query);
+      await showAppOptionsSheet<String>(
+        context,
+        title: entry.displayName,
+        subtitle: _parentLabel(entry.parent),
+        options: [
+          AppSheetOption(value: 'preview', label: s.t('action_preview'), icon: Icons.visibility_outlined),
+          AppSheetOption(value: 'parent', label: s.t('search_open_parent'), icon: Icons.folder_open_rounded),
+        ],
+        onSelected: (action) {
+          if (!mounted) return;
+          if (action == 'parent') {
+            widget.onOpenFolder?.call(entry.parent);
+          } else {
+            widget.onPreviewFile(entry);
+          }
+        },
+      );
     } else {
       ui.selectOnly(entry.messageId);
     }
   }
+
+  String _parentLabel(String path) => path == '/'
+      ? context.read<VaultProvider>().activeVaultTitle
+      : path.split('/').where((segment) => segment.isNotEmpty).join(' › ');
 
   Future<String?> _prompt(BuildContext context, String title, {String initial = ''}) {
     final settings = context.read<AppSettingsProvider>();
@@ -258,7 +317,7 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
     final ui = context.read<DriveUiProvider>();
     ui.clearSelection();
     await context.read<VaultProvider>().refresh();
-    if (!mounted) return;
+    if (!mounted || widget.vaultSearch) return;
     await _runSearch();
   }
 
@@ -437,13 +496,42 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
 
     if (_loading) return const AppListSkeleton();
 
-    final files = _visibleFiles(ui);
+    if (widget.vaultSearch && _sortedBy != ui.searchOrder) {
+      sortSearchMatches(_folders, ui.searchOrder, trimmed, (f) => f.name, (f) => f.path);
+      sortSearchMatches(_results, ui.searchOrder, trimmed, (e) => e.displayName, (e) => e.path);
+      if (_sortedBy != null && _scroll!.hasClients) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _scroll!.hasClients) _scroll!.jumpTo(0);
+        });
+      }
+      _sortedBy = ui.searchOrder;
+    }
+    final files = widget.vaultSearch ? _results : _visibleFiles(ui);
     final folders = _folders;
     final totalCount = folders.length + files.length;
     if (totalCount == 0) {
-      return AppEmptyState(
-        icon: Icons.search_off_rounded,
-        title: settings.t('search_no_results', {'query': trimmed}),
+      return Column(
+        children: [
+          if (widget.vaultSearch) const VaultSearchToolbar(0),
+          Expanded(
+            child: Center(
+              child: SingleChildScrollView(
+                child: AppEmptyState(
+                  icon: Icons.search_off_rounded,
+                  title: settings.t('search_no_results', {'query': trimmed}),
+                  action: widget.vaultSearch
+                      ? TextButton(
+                          onPressed: ui.toggleSearchFoldersOnly,
+                          child: Text(settings.t(widget.foldersOnly
+                              ? 'search_in_files'
+                              : 'search_in_folders')),
+                        )
+                      : null,
+                ),
+              ),
+            ),
+          ),
+        ],
       );
     }
 
@@ -452,7 +540,7 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
         Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (!compact)
+            if (!widget.vaultSearch && !compact)
               Padding(
                 padding: EdgeInsets.fromLTRB(hPad, 10, hPad, 2),
                 child: Text(
@@ -463,7 +551,9 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
                   ),
                 ),
               ),
-            if (compact)
+            if (widget.vaultSearch)
+              VaultSearchToolbar(totalCount)
+            else if (compact)
               VaultCompactSortBar(
                 totalCount: totalCount,
                 sortField: ui.sortField,
@@ -493,19 +583,29 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
                         crossAxisSpacing: 12,
                         mainAxisSpacing: 12,
                       ),
+                      controller: _scroll,
                       itemCount: totalCount,
                       itemBuilder: (context, i) {
                         if (i < folders.length) {
                           final folder = folders[i];
                           return VaultFolderGridTile(
                             name: folder.name,
-                            subtitle: folder.parentPath == '/' ? null : folder.parentPath,
+                            subtitle: widget.vaultSearch
+                                ? _parentLabel(folder.parentPath)
+                                : (folder.parentPath == '/' ? null : folder.parentPath),
+                            searchTitle: widget.vaultSearch
+                                ? SearchMatchTitle(folder.name, trimmed)
+                                : null,
                             onOpen: () => widget.onOpenFolder?.call(folder.path),
                           );
                         }
                         final entry = files[i - folders.length];
                         return VaultFileGridTile(
                           entry: entry,
+                          searchTitle: widget.vaultSearch
+                              ? SearchMatchTitle(entry.displayName, trimmed)
+                              : null,
+                          searchPath: widget.vaultSearch ? _parentLabel(entry.parent) : null,
                           selected: ui.isSelected(entry.messageId),
                           onTap: () => _handleFileTap(entry, files),
                           onDoubleTap: isInTrash(entry.path)
@@ -521,13 +621,23 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
                     )
                   : ListView.builder(
                       padding: const EdgeInsets.only(bottom: 88),
+                      controller: _scroll,
                       itemCount: totalCount,
                       itemBuilder: (context, i) {
                         if (i < folders.length) {
                           final folder = folders[i];
                           return VaultFolderListRow(
                             name: folder.name,
-                            subtitle: folder.parentPath == '/' ? null : folder.parentPath,
+                            subtitle: widget.vaultSearch
+                                ? _parentLabel(folder.parentPath)
+                                : (folder.parentPath == '/' ? null : folder.parentPath),
+                            searchTitle: widget.vaultSearch
+                                ? SearchMatchTitle(folder.name, trimmed)
+                                : null,
+                            trailing: widget.vaultSearch
+                                ? Icon(Icons.chevron_right_rounded,
+                                    size: 19, color: theme.colorScheme.onSurfaceVariant)
+                                : null,
                             mtime: folder.mtime,
                             size: folder.size,
                             onOpen: () => widget.onOpenFolder?.call(folder.path),
@@ -536,6 +646,10 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
                         final entry = files[i - folders.length];
                         return VaultFileListRow(
                           entry: entry,
+                          searchTitle: widget.vaultSearch
+                              ? SearchMatchTitle(entry.displayName, trimmed)
+                              : null,
+                          searchPath: widget.vaultSearch ? _parentLabel(entry.parent) : null,
                           selected: ui.isSelected(entry.messageId),
                           onTap: () => _handleFileTap(entry, files),
                           onDoubleTap: isInTrash(entry.path)

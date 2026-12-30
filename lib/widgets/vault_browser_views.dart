@@ -92,6 +92,7 @@ List<PopupMenuEntry<String>> fileMenuItems({
 }
 
 class VaultFolderListRow extends StatelessWidget {
+  final Widget? searchTitle;
   final String name;
   final String? subtitle;
   final DateTime mtime;
@@ -102,6 +103,7 @@ class VaultFolderListRow extends StatelessWidget {
 
   const VaultFolderListRow({
     super.key,
+    this.searchTitle,
     required this.name,
     this.subtitle,
     required this.mtime,
@@ -138,9 +140,9 @@ class VaultFolderListRow extends StatelessWidget {
             child: Padding(
               padding: EdgeInsets.symmetric(
                 horizontal: hPad,
-                vertical: compact ? 10 : 8,
+                vertical: searchTitle != null ? 15 : (compact ? 10 : 8),
               ),
-              child: compact
+              child: compact || searchTitle != null
                   ? _buildCompactRow(theme, cs, mtimeText, sizeText)
                   : _buildWideRow(theme, cs, mtimeText, sizeText),
             ),
@@ -178,8 +180,8 @@ class VaultFolderListRow extends StatelessWidget {
   ) {
     final parts = <String>[
       if (subtitle != null && subtitle!.isNotEmpty) subtitle!,
-      if (mtimeText != '—') mtimeText,
-      if (sizeText != '—') sizeText,
+      if (searchTitle == null && mtimeText != '—') mtimeText,
+      if (searchTitle == null && sizeText != '—') sizeText,
     ];
     final meta = parts.isEmpty ? '—' : parts.join(' · ');
 
@@ -193,7 +195,7 @@ class VaultFolderListRow extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
-              Text(
+              searchTitle ?? Text(
                 name,
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
@@ -294,6 +296,8 @@ String _formatFolderMtime(DateTime dt) {
 }
 
 class VaultFileListRow extends StatelessWidget {
+  final Widget? searchTitle;
+  final String? searchPath;
   final VaultEntry entry;
   final bool selected;
   final VoidCallback onTap;
@@ -305,6 +309,8 @@ class VaultFileListRow extends StatelessWidget {
 
   const VaultFileListRow({
     super.key,
+    this.searchTitle,
+    this.searchPath,
     required this.entry,
     required this.selected,
     required this.onTap,
@@ -346,9 +352,9 @@ class VaultFileListRow extends StatelessWidget {
             child: Padding(
               padding: EdgeInsets.symmetric(
                 horizontal: hPad,
-                vertical: compact ? 10 : 8,
+                vertical: searchTitle != null ? 15 : (compact ? 10 : 8),
               ),
-              child: compact
+              child: compact || searchTitle != null
                   ? _buildCompactRow(context, theme, cs, mtimeText, sizeText)
                   : _buildWideRow(context, theme, cs, mtimeText, sizeText),
             ),
@@ -412,7 +418,7 @@ class VaultFileListRow extends StatelessWidget {
               Row(
                 children: [
                   Flexible(
-                    child: Text(
+                    child: searchTitle ?? Text(
                       entry.displayName,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
@@ -430,7 +436,7 @@ class VaultFileListRow extends StatelessWidget {
               ),
               const SizedBox(height: 2),
               Text(
-                '$sizeText · $mtimeText',
+                searchPath ?? '$sizeText · $mtimeText',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: theme.textTheme.bodySmall?.copyWith(
@@ -513,6 +519,7 @@ class VaultFileListRow extends StatelessWidget {
 }
 
 class VaultFolderGridTile extends StatelessWidget {
+  final Widget? searchTitle;
   final String name;
   final String? subtitle;
   final VoidCallback onOpen;
@@ -526,6 +533,7 @@ class VaultFolderGridTile extends StatelessWidget {
 
   const VaultFolderGridTile({
     super.key,
+    this.searchTitle,
     required this.name,
     this.subtitle,
     required this.onOpen,
@@ -639,7 +647,7 @@ class VaultFolderGridTile extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Text(
+                      searchTitle ?? Text(
                         name,
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
@@ -708,7 +716,7 @@ class VaultFolderGridTile extends StatelessWidget {
                       ),
                     ),
                     const Spacer(),
-                    Text(
+                    searchTitle ?? Text(
                       name,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
@@ -742,6 +750,8 @@ class VaultFolderGridTile extends StatelessWidget {
 }
 
 class VaultFileGridTile extends StatelessWidget {
+  final Widget? searchTitle;
+  final String? searchPath;
   final VaultEntry entry;
   final bool selected;
   final VoidCallback onTap;
@@ -755,6 +765,8 @@ class VaultFileGridTile extends StatelessWidget {
 
   const VaultFileGridTile({
     super.key,
+    this.searchTitle,
+    this.searchPath,
     required this.entry,
     required this.selected,
     required this.onTap,
@@ -853,7 +865,7 @@ class VaultFileGridTile extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Text(
+                      searchTitle ?? Text(
                         entry.displayName,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
@@ -867,7 +879,7 @@ class VaultFileGridTile extends StatelessWidget {
                         children: [
                           Flexible(
                             child: Text(
-                              formatSize(entry.size),
+                              searchPath ?? formatSize(entry.size),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: theme.textTheme.bodySmall?.copyWith(
@@ -936,7 +948,7 @@ class VaultFileGridTile extends StatelessWidget {
                       ),
                     ),
                     const Spacer(),
-                    Text(
+                    searchTitle ?? Text(
                       entry.displayName,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
@@ -950,7 +962,7 @@ class VaultFileGridTile extends StatelessWidget {
                       children: [
                         Flexible(
                           child: Text(
-                            formatSize(entry.size),
+                            searchPath ?? formatSize(entry.size),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: theme.textTheme.bodySmall?.copyWith(
@@ -998,6 +1010,7 @@ class VaultListHeader extends StatelessWidget {
   final SortDirection sortDirection;
   final void Function(VaultSortField field) onSort;
   final Map<String, String> labels;
+  final Widget? scopeSelector;
 
   const VaultListHeader({
     super.key,
@@ -1005,6 +1018,7 @@ class VaultListHeader extends StatelessWidget {
     required this.sortDirection,
     required this.onSort,
     required this.labels,
+    this.scopeSelector,
   });
 
   Widget _headerCell(
@@ -1064,12 +1078,21 @@ class VaultListHeader extends StatelessWidget {
         children: [
           // Align with 38px badge + 12px gap
           const SizedBox(width: 50),
-          _headerCell(
-            context,
-            label: labels['col_name']!,
-            field: VaultSortField.name,
-            align: TextAlign.start,
+          Expanded(
             flex: 8,
+            child: Row(
+              children: [
+                _headerCell(
+                  context,
+                  label: labels['col_name']!,
+                  field: VaultSortField.name,
+                  align: TextAlign.start,
+                  flex: 1,
+                ),
+                if (scopeSelector != null)
+                  Flexible(flex: 2, child: scopeSelector!),
+              ],
+            ),
           ),
           const SizedBox(width: 8),
           _headerCell(
@@ -1101,6 +1124,7 @@ class VaultCompactSortBar extends StatelessWidget {
   final SortDirection sortDirection;
   final void Function(VaultSortField field) onSort;
   final Map<String, String> labels;
+  final Widget? scopeSelector;
 
   const VaultCompactSortBar({
     super.key,
@@ -1109,12 +1133,19 @@ class VaultCompactSortBar extends StatelessWidget {
     required this.sortDirection,
     required this.onSort,
     required this.labels,
+    this.scopeSelector,
   });
 
   String _labelFor(VaultSortField field) => switch (field) {
         VaultSortField.name => labels['col_name'] ?? 'Name',
         VaultSortField.mtime => labels['col_mtime'] ?? 'Modified',
         VaultSortField.size => labels['col_size'] ?? 'Size',
+      };
+
+  IconData _iconFor(VaultSortField field) => switch (field) {
+        VaultSortField.name => Icons.sort_by_alpha_rounded,
+        VaultSortField.mtime => Icons.schedule_rounded,
+        VaultSortField.size => Icons.data_usage_rounded,
       };
 
   Future<void> _openSortSheet(BuildContext context) async {
@@ -1128,11 +1159,7 @@ class VaultCompactSortBar extends StatelessWidget {
         for (final f in VaultSortField.values)
           AppSheetOption<VaultSortField>(
             value: f,
-            icon: switch (f) {
-              VaultSortField.name => Icons.sort_by_alpha_rounded,
-              VaultSortField.mtime => Icons.schedule_rounded,
-              VaultSortField.size => Icons.data_usage_rounded,
-            },
+            icon: _iconFor(f),
             label: _labelFor(f),
             subtitle: sortField == f ? dirHint : null,
             selected: sortField == f,
@@ -1150,11 +1177,16 @@ class VaultCompactSortBar extends StatelessWidget {
     final countText = (labels['items_count'] ?? '{count}')
         .replaceAll('{count}', '$totalCount');
 
+    final sortLabel = _labelFor(sortField);
+    final arrow = sortDirection == SortDirection.ascending
+        ? Icons.arrow_upward_rounded
+        : Icons.arrow_downward_rounded;
     return Padding(
       padding: EdgeInsets.symmetric(horizontal: hPad, vertical: 6),
       child: Row(
         children: [
-          Expanded(
+          ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * .28),
             child: Text(
               countText,
               maxLines: 1,
@@ -1165,14 +1197,53 @@ class VaultCompactSortBar extends StatelessWidget {
               ),
             ),
           ),
-          AppCapsulePill(
-            icon: Icons.sort_rounded,
-            label: _labelFor(sortField),
-            trailingIcon: sortDirection == SortDirection.ascending
-                ? Icons.arrow_upward_rounded
-                : Icons.arrow_downward_rounded,
-            active: true,
-            onTap: () => _openSortSheet(context),
+          const SizedBox(width: 8),
+          Expanded(
+            child: LayoutBuilder(
+              builder: (context, box) {
+                final scale = MediaQuery.textScalerOf(context).scale(12) / 12;
+                final compactSort = scopeSelector != null && box.maxWidth < 230 * scale;
+                return Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    if (scopeSelector != null) ...[
+                      Flexible(child: scopeSelector!),
+                      const SizedBox(width: 6),
+                    ],
+                    if (compactSort)
+                      IconButton(
+                        key: const ValueKey('vault-sort-button'),
+                        tooltip: "${labels['sort_sheet_title']} · $sortLabel",
+                        style: IconButton.styleFrom(
+                          foregroundColor: cs.primary,
+                          backgroundColor: AppUiTokens.softPrimaryFill(cs, theme.brightness),
+                          minimumSize: const Size(48, 36),
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        onPressed: () => _openSortSheet(context),
+                        icon: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(_iconFor(sortField), size: 17),
+                            const SizedBox(width: 2),
+                            Icon(arrow, size: 14),
+                          ],
+                        ),
+                      )
+                    else
+                      AppCapsulePill(
+                        key: const ValueKey('vault-sort-button'),
+                        icon: Icons.sort_rounded,
+                        label: sortLabel,
+                        trailingIcon: arrow,
+                        active: true,
+                        onTap: () => _openSortSheet(context),
+                      ),
+                  ],
+                );
+              },
+            ),
           ),
         ],
       ),

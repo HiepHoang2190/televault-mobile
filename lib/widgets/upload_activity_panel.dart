@@ -7,7 +7,6 @@ import '../providers/app_settings_provider.dart';
 import '../providers/drive_ui_provider.dart';
 import '../providers/session_provider.dart';
 import '../services/transfer_service.dart';
-import '../utils/transfer_format.dart';
 import '../widgets/app_ui_components.dart';
 import '../widgets/transfer_task_tile.dart';
 
@@ -46,8 +45,6 @@ class UploadActivityPanel extends StatelessWidget {
         );
         if (queue.tasks.isEmpty) return const SizedBox.shrink();
 
-        final upSpeed = queue.uploadBytesPerSecond;
-        final dlSpeed = queue.downloadBytesPerSecond;
         final title = active.isEmpty
             ? settings.t('upload_panel_title_idle', {'count': '${queue.tasks.length}'})
             : settings.t('upload_panel_title_active', {
@@ -116,21 +113,6 @@ class UploadActivityPanel extends StatelessWidget {
                       ],
                     ),
                   ),
-                  if (expanded && (upSpeed > 0 || dlSpeed > 0))
-                    Container(
-                      color: cs.surfaceContainerLow,
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-                      child: Wrap(
-                        spacing: 8,
-                        runSpacing: 4,
-                        children: [
-                          if (upSpeed > 0)
-                            AppStatusBadge(label: '↑ ${formatTransferSpeed(upSpeed)}'),
-                          if (dlSpeed > 0)
-                            AppStatusBadge(label: '↓ ${formatTransferSpeed(dlSpeed)}'),
-                        ],
-                      ),
-                    ),
                   if (expanded) ...[
                     TabBar(
                       labelPadding: EdgeInsets.zero,

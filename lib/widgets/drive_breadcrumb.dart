@@ -378,7 +378,7 @@ class _VaultBreadcrumbBarState extends State<VaultBreadcrumbBar> {
     if (items.isEmpty) return const SizedBox.shrink();
 
     final cs = Theme.of(context).colorScheme;
-    final showBack = widget.onGoUp != null && items.length > 1;
+    final showBack = widget.onGoUp != null;
 
     return Padding(
       padding: widget.padding,
@@ -534,7 +534,10 @@ class _TruncatedBreadcrumbLabel extends StatelessWidget {
 class DriveBreadcrumb extends StatelessWidget {
   static const rootLabel = 'My Drive';
 
-  const DriveBreadcrumb({super.key});
+  const DriveBreadcrumb({super.key, this.onBackToResults, this.onSelectPath});
+
+  final ValueChanged<String>? onSelectPath;
+  final VoidCallback? onBackToResults;
 
   @override
   Widget build(BuildContext context) {
@@ -574,11 +577,10 @@ class DriveBreadcrumb extends StatelessWidget {
 
     return VaultBreadcrumbBar(
       items: items,
-      onSelectPath: vp.goTo,
-      onGoUp: targets.length > 1
-          ? () => vp.goTo(targets[targets.length - 2])
-          : null,
-      backTooltip: s['pick_folder_up'],
+      onSelectPath: onSelectPath ?? vp.goTo,
+      onGoUp: onBackToResults ??
+          (targets.length > 1 ? () => vp.goTo(targets[targets.length - 2]) : null),
+      backTooltip: s[onBackToResults == null ? 'pick_folder_up' : 'search_show_results'],
       overflowTooltip: s['breadcrumb_more_folders'],
     );
   }

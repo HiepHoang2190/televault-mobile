@@ -21,6 +21,7 @@ import '../utils/trash.dart';
 import '../widgets/app_breakpoints.dart';
 import '../widgets/app_skeleton.dart';
 import '../widgets/app_ui_components.dart';
+import '../widgets/browse_scope_dropdown.dart';
 import '../widgets/drive_breadcrumb.dart';
 import '../widgets/floating_selection_bar.dart';
 import '../widgets/folder_tag_editor_dialog.dart';
@@ -570,8 +571,11 @@ class _BrowserScreenState extends State<BrowserScreen> {
     Map<String, String> s,
     int totalCount,
   ) {
+    final inTrash = isTrashOrInTrash(context.read<VaultProvider>().currentFolder);
+    final scope = inTrash || ui.resultFolder != null ? null : const BrowseScopeDropdown();
     if (AppBreakpoints.isCompact(context)) {
       return VaultCompactSortBar(
+        scopeSelector: scope,
         totalCount: totalCount,
         sortField: ui.sortField,
         sortDirection: ui.sortDirection,
@@ -580,6 +584,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
       );
     }
     return VaultListHeader(
+      scopeSelector: scope,
       sortField: ui.sortField,
       sortDirection: ui.sortDirection,
       onSort: ui.setSort,
@@ -587,12 +592,34 @@ class _BrowserScreenState extends State<BrowserScreen> {
     );
   }
 
+  Widget _emptyBody(
+    BuildContext context,
+    VaultProvider vp,
+    DriveUiProvider ui,
+    Map<String, String> s,
+  ) {
+    final body = vp.syncing ? const AppListSkeleton() : _emptyState(context, vp, s);
+    if (isTrashOrInTrash(vp.currentFolder)) return body;
+    // Keep scope switching available even if this view has no results.
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _sortToolbar(context, ui, s, 0),
+        const Divider(height: 1),
+        Expanded(child: body),
+      ],
+    );
+  }
+
+  PageStorageKey _browseKey(VaultProvider vp, DriveUiProvider ui) =>
+      PageStorageKey((vp.activeChatId, vp.scope, vp.currentFolder, ui.viewMode));
+
   Widget _listBody(BuildContext context, VaultProvider vp, DriveUiProvider ui) {
     final s = context.watch<AppSettingsProvider>().labels;
     if (vp.scope == BrowseScope.stories) {
       final stories = vp.sortedStories(ui.sortField, ui.sortDirection);
       if (stories.isEmpty) {
-        return vp.syncing ? const AppListSkeleton() : _emptyState(context, vp, s);
+        return _emptyBody(context, vp, ui, s);
       }
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -601,6 +628,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
           const Divider(height: 1),
           Expanded(
             child: ListView.builder(
+              key: _browseKey(vp, ui),
               padding: const EdgeInsets.only(bottom: 88),
               itemCount: stories.length,
               itemBuilder: (context, i) {
@@ -625,10 +653,11 @@ class _BrowserScreenState extends State<BrowserScreen> {
 
     final listing = vp.sortedListing(ui.sortField, ui.sortDirection);
     if (listing.folders.isEmpty && listing.files.isEmpty) {
-      return vp.syncing ? const AppListSkeleton() : _emptyState(context, vp, s);
+      return _emptyBody(context, vp, ui, s);
     }
-    final all = vp.allEntries;
-    final folderStats = computeSubfolderStats(all, vp.currentFolder);
+    final folderStats = listing.folders.isEmpty
+        ? const <String, FolderStats>{}
+        : computeSubfolderStats(vp.allEntries, vp.currentFolder);
     final defaultDate = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
     final totalCount = listing.folders.length + listing.files.length;
 
@@ -639,6 +668,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
         const Divider(height: 1),
         Expanded(
           child: ListView.builder(
+            key: _browseKey(vp, ui),
             padding: const EdgeInsets.only(bottom: 88),
             itemCount: totalCount,
             itemBuilder: (context, i) {
@@ -688,7 +718,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
     if (vp.scope == BrowseScope.stories) {
       final stories = vp.sortedStories(ui.sortField, ui.sortDirection);
       if (stories.isEmpty) {
-        return vp.syncing ? const AppListSkeleton() : _emptyState(context, vp, s);
+        return _emptyBody(context, vp, ui, s);
       }
       final storyCovers = computeStoryCovers(vp.allEntries, stories);
       final hasCovers = storyCovers.values.any((m) => m.hasCover || m.hasFormats);
@@ -707,6 +737,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
           const Divider(height: 1),
           Expanded(
             child: GridView.builder(
+              key: _browseKey(vp, ui),
               padding: EdgeInsets.fromLTRB(hPad, 12, hPad, 88),
               gridDelegate: gridDelegate,
               itemCount: stories.length,
@@ -736,9 +767,11 @@ class _BrowserScreenState extends State<BrowserScreen> {
 
     final listing = vp.sortedListing(ui.sortField, ui.sortDirection);
     if (listing.folders.isEmpty && listing.files.isEmpty) {
-      return vp.syncing ? const AppListSkeleton() : _emptyState(context, vp, s);
+      return _emptyBody(context, vp, ui, s);
     }
-    final subfolderCovers = computeSubfolderCovers(vp.allEntries, vp.currentFolder);
+    final subfolderCovers = listing.folders.isEmpty
+        ? const <String, FolderCoverMeta>{}
+        : computeSubfolderCovers(vp.allEntries, vp.currentFolder);
     final hasCovers = subfolderCovers.values.any((m) => m.hasCover || m.hasFormats);
     final gridDelegate = SliverGridDelegateWithMaxCrossAxisExtent(
       maxCrossAxisExtent: compact ? 176.0 : 180.0,
@@ -756,6 +789,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
         const Divider(height: 1),
         Expanded(
           child: GridView.builder(
+            key: _browseKey(vp, ui),
             padding: EdgeInsets.fromLTRB(hPad, 12, hPad, 88),
             gridDelegate: gridDelegate,
             itemCount: totalCount,
@@ -803,7 +837,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
     final ui = context.watch<DriveUiProvider>();
     final viewMode = ui.viewMode;
     final showBreadcrumb =
-        vp.scope == BrowseScope.folders && vp.currentFolder != '/';
+        vp.scope == BrowseScope.folders && (vp.currentFolder != '/' || ui.resultFolder == '/');
 
     if (_lastFolder != vp.currentFolder) {
       _lastFolder = vp.currentFolder;
@@ -815,56 +849,6 @@ class _BrowserScreenState extends State<BrowserScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (ui.returnSearchQuery != null) ...[
-          Builder(
-            builder: (ctx) {
-              final theme = Theme.of(ctx);
-              final cs = theme.colorScheme;
-              final settings = ctx.watch<AppSettingsProvider>();
-              final q = ui.returnSearchQuery!;
-              return Material(
-                color: AppUiTokens.softPrimaryFill(cs, theme.brightness),
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(8, 4, 4, 4),
-                  child: Row(
-                    children: [
-                      Icon(Icons.arrow_back_rounded, size: 16, color: cs.primary),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: InkWell(
-                          key: const ValueKey<String>('return-to-search-btn'),
-                          onTap: ui.restoreSavedSearch,
-                          borderRadius: BorderRadius.circular(6),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 4),
-                            child: Text(
-                              settings.t('search_return_banner', {'query': q}),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                color: cs.primary,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                      IconButton(
-                        key: const ValueKey<String>('dismiss-return-search-btn'),
-                        icon: Icon(Icons.close_rounded, size: 16, color: cs.primary),
-                        visualDensity: VisualDensity.compact,
-                        constraints: const BoxConstraints.tightFor(width: 32, height: 32),
-                        padding: EdgeInsets.zero,
-                        onPressed: ui.clearReturnSearch,
-                      ),
-                    ],
-                  ),
-                ),
-              );
-            },
-          ),
-          const Divider(height: 1),
-        ],
         if (showBreadcrumb) ...[
           Material(
             color: Theme.of(context).colorScheme.surface,
@@ -872,7 +856,16 @@ class _BrowserScreenState extends State<BrowserScreen> {
               constraints: const BoxConstraints(
                 minHeight: AppUiTokens.subHeaderHeight,
               ),
-              child: const DriveBreadcrumb(),
+              child: DriveBreadcrumb(
+                onSelectPath: (path) {
+                  final result = ui.resultFolder;
+                  if (result != null && !path.startsWith(result)) ui.closeSearch();
+                  vp.goTo(path);
+                },
+                onBackToResults: vp.currentFolder == ui.resultFolder
+                    ? ui.openSearch
+                    : null,
+              ),
             ),
           ),
           const Divider(height: 1),

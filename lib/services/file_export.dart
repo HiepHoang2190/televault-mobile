@@ -15,6 +15,21 @@ import 'vault_service.dart';
 
 enum EncryptedExportMode { decryptedOriginal, rawEncryptedBackup }
 
+/// Scopes cancellation to the files enqueued by a single folder export.
+class FolderExportController {
+  FolderExportController(this._queue);
+
+  final TransferQueue _queue;
+  final _tasks = <TransferTask>{};
+  bool _cancelled = false;
+
+  void cancel() {
+    if (_cancelled) return;
+    _cancelled = true;
+    _queue.cancelGroup(_tasks);
+  }
+}
+
 class FolderExportResult {
   final int saved;
   final int failed;
@@ -83,6 +98,7 @@ Future<String> _ensureLocalPath(
     final (task, done) = vault.enqueueDownload(entry);
     onDownloading?.call(task, done);
     await done;
+    task.throwIfCancelled();
     localPath = await vault.readLocalPath(entry.messageId);
   }
   if (localPath == null || !File(localPath).existsSync()) {
@@ -214,6 +230,7 @@ Future<FolderExportResult?> exportVaultFolder({
   required IndexDb db,
   required VaultService vault,
   required String folderPrefix,
+  FolderExportController? controller,
   void Function(int current, int total, String fileName)? onProgress,
   void Function(TransferTask task, Future<void> done)? onDownloading,
 }) async {
@@ -230,7 +247,6 @@ Future<FolderExportResult?> exportVaultFolder({
   final destRoot = p.join(target.dir, rootName);
   var saved = 0;
   var failed = 0;
-  var cancelled = 0;
 
   // Enqueue all uncached files upfront so the user immediately sees the full
   // folder download queue and benefits from concurrent downloads.
@@ -241,18 +257,26 @@ Future<FolderExportResult?> exportVaultFolder({
     Future<void>? done,
   })>[];
   for (final entry in files) {
+    if (controller?._cancelled == true) break;
     final existing = await vault.readLocalPath(entry.messageId);
+    if (controller?._cancelled == true) break;
     if (existing != null && File(existing).existsSync()) {
       jobs.add((entry: entry, cachedPath: existing, task: null, done: null));
     } else {
       final (task, done) = vault.enqueueDownload(entry);
+      controller?._tasks.add(task);
       // Prevent unhandled async error reports before the loop awaits `done`.
       done.catchError((_) {});
       jobs.add((entry: entry, cachedPath: null, task: task, done: done));
     }
   }
 
+  var cancelled = files.length - jobs.length;
   for (var i = 0; i < jobs.length; i++) {
+    if (controller?._cancelled == true) {
+      cancelled += jobs.length - i;
+      break;
+    }
     final job = jobs[i];
     final entry = job.entry;
     onProgress?.call(i + 1, jobs.length, entry.name);
@@ -274,6 +298,10 @@ Future<FolderExportResult?> exportVaultFolder({
       }
       if (localPath == null || !File(localPath).existsSync()) {
         throw StateError('Không tải được ${entry.name}');
+      }
+      if (controller?._cancelled == true) {
+        cancelled++;
+        continue;
       }
       final relUnderFolder = entry.path.substring(folderPrefix.length);
       final relativePath = p.join(rootName, relUnderFolder);

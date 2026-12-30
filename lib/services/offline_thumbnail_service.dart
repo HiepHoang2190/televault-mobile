@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart';
@@ -20,6 +21,8 @@ import 'readers/cbz_book.dart';
 
 /// Captures a single thumbnail frame (JPEG bytes) from [mediaUri].
 typedef VideoFrameCapturer = Future<Uint8List?> Function(String mediaUri);
+
+typedef PlaybackFrameCapturer = Future<Uint8List?> Function();
 
 /// Manages privacy-safe thumbnails for offline downloads.
 ///
@@ -75,8 +78,8 @@ class OfflineThumbnailService extends ChangeNotifier {
 
   final Map<String, Uint8List> _ramPlain = <String, Uint8List>{};
   final Map<String, Uint8List> _ramEncrypted = <String, Uint8List>{};
-  final Map<String, Future<Uint8List?>> _inFlight =
-      <String, Future<Uint8List?>>{};
+  final _inFlight =
+      <String, ({bool playback, int? revision, Future<Uint8List?> result})>{};
   Future<void> _serialQueue = Future<void>.value();
 
   bool _isVaultUnlocked = false;
@@ -140,63 +143,120 @@ class OfflineThumbnailService extends ChangeNotifier {
     return _ramPlain[key];
   }
 
-  /// Requests (or loads/generates) a thumbnail for [file].
-  ///
-  /// Requests are deduplicated per `(chatId, messageId)` and serialized so at
-  /// most one frame capture runs at a time.
   Future<Uint8List?> requestThumbnail(OfflineFileRecord file) {
-    final key = _keyOf(file.chatId, file.messageId);
-    final existing = _inFlight[key];
-    if (existing != null) return existing;
+    if (file.kind != ViewerKind.video && file.kind != ViewerKind.comic) {
+      return Future.value(null);
+    }
+    return _enqueue(
+      key: _keyOf(file.chatId, file.messageId),
+      source: File(file.offlinePath),
+      isEncrypted: file.isEncrypted,
+      isComic: file.kind == ViewerKind.comic,
+    );
+  }
 
-    final completer = Completer<Uint8List?>();
-    _inFlight[key] = completer.future;
+  /// Defers even waiting for a player frame until both caches miss.
+  Future<void> ensurePlaybackThumbnail({
+    required int chatId,
+    required int messageId,
+    required String offlinePath,
+    required bool isEncrypted,
+    required PlaybackFrameCapturer capture,
+  }) async {
+    await _enqueue(
+      key: _keyOf(chatId, messageId),
+      source: File(offlinePath),
+      isEncrypted: isEncrypted,
+      capture: capture,
+    );
+  }
 
-    _serialQueue = _serialQueue.then((_) async {
+  Future<Uint8List?> _enqueue({
+    required String key,
+    required File source,
+    required bool isEncrypted,
+    bool isComic = false,
+    PlaybackFrameCapturer? capture,
+  }) async {
+    final revision = isEncrypted ? _keyService.sessionRevision.value : null;
+    // Only Downloads requests in the same session are interchangeable.
+    // Each player has its own lifetime and may need to retry a cancelled shot.
+    while (true) {
+      final active = _inFlight[key];
+      if (active == null) break;
+      if (capture == null && !active.playback && active.revision == revision) {
+        return active.result;
+      }
+      await active.result;
+    }
+
+    // Serialize background decoders. Waiting on an already playing video
+    // should only delay requests for that same video.
+    final ready = capture == null ? _serialQueue : Future<void>.value();
+    final pending = ready.then<Uint8List?>((_) async {
       try {
-        final result = await _loadOrGenerate(file);
-        if (!completer.isCompleted) completer.complete(result);
+        if (_disposed || !source.existsSync()) return null;
+        if (revision != null) {
+          if (revision != _keyService.sessionRevision.value) return null;
+          return await _loadOrGenerateEncryptedVideo(
+            source,
+            key,
+            capture,
+            revision,
+          );
+        }
+        final cached = _ramPlain[key];
+        if (cached != null) return cached;
+        if (isComic) return await _loadOrGenerateCbz(source, key);
+        return await _loadOrGeneratePlainVideo(source, key, capture);
       } catch (_) {
-        if (!completer.isCompleted) completer.complete(null);
+        return null;
       } finally {
         _inFlight.remove(key);
       }
     });
-
-    return completer.future;
+    _inFlight[key] = (
+      playback: capture != null,
+      revision: revision,
+      result: pending,
+    );
+    if (capture == null) _serialQueue = pending.then<void>((_) {});
+    return pending;
   }
 
-  Future<Uint8List?> _loadOrGenerate(OfflineFileRecord file) async {
-    if (_disposed) return null;
-    if (file.kind != ViewerKind.video && file.kind != ViewerKind.comic) {
-      return null;
+  // Validate once before admitting a video image to RAM. Both JPEG and PNG
+  // are possible because the player can fall back to a repaint boundary.
+  static Future<bool> _isImage(Uint8List bytes) async {
+    if (bytes.isEmpty) return false;
+    ui.Codec? codec;
+    try {
+      codec = await ui.instantiateImageCodec(
+        bytes,
+        targetWidth: 1,
+        targetHeight: 1,
+      );
+      final frame = await codec.getNextFrame();
+      frame.image.dispose();
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      codec?.dispose();
     }
-    final offlineFile = File(file.offlinePath);
-    if (!offlineFile.existsSync()) return null;
-
-    final key = _keyOf(file.chatId, file.messageId);
-
-    if (file.isEncrypted) {
-      return _loadOrGenerateEncryptedVideo(file, offlineFile, key);
-    }
-
-    final cachedRam = _ramPlain[key];
-    if (cachedRam != null) return cachedRam;
-
-    if (file.kind == ViewerKind.comic) {
-      return _loadOrGenerateCbz(offlineFile, key);
-    }
-    return _loadOrGeneratePlainVideo(offlineFile, key);
   }
 
   Future<Uint8List?> _loadOrGenerateEncryptedVideo(
-    OfflineFileRecord file,
     File offlineFile,
     String key,
+    PlaybackFrameCapturer? capture,
+    int revision,
   ) async {
+    bool sessionChanged() =>
+        _disposed || revision != _keyService.sessionRevision.value;
     final unlocked = await _keyService.isUnlocked();
+    if (sessionChanged()) return null;
     _isVaultUnlocked = unlocked;
-    if (!unlocked || _disposed) {
+    if (!unlocked) {
       _clearEncryptedRam();
       return null;
     }
@@ -213,14 +273,7 @@ class OfflineThumbnailService extends ChangeNotifier {
     }
 
     final derived = await _keyService.tryResolveFileKeyForHeader(header);
-    if (derived == null) {
-      if (kDebugMode) {
-        debugPrint(
-          '[OfflineThumb] enc key unresolved chat=${file.chatId} msg=${file.messageId}',
-        );
-      }
-      return null;
-    }
+    if (derived == null) return null;
 
     final thumbFile = File(p.join(_thumbRootDir, '$key.tvthumb'));
     Uint8List? thumbKey;
@@ -230,39 +283,30 @@ class OfflineThumbnailService extends ChangeNotifier {
       if (thumbFile.existsSync()) {
         final encryptedBytes = await thumbFile.readAsBytes();
         final plain = await _decryptThumb(encryptedBytes, thumbKey);
-        if (plain != null && await _keyService.isUnlocked() && !_disposed) {
-          _ramEncrypted[key] = plain;
-          notifyListeners();
-          return plain;
+        if (plain != null) {
+          if (await _isImage(plain) &&
+              await _keyService.isUnlocked() &&
+              !sessionChanged()) {
+            _ramEncrypted[key] = plain;
+            notifyListeners();
+            return plain;
+          }
+          _zeroBytes(plain);
         }
-        // Corrupt or stale cache file — fall through to regenerate.
       }
 
-      final session = await EncryptedVideoProxyServer.startSession(
-        encryptedFile: offlineFile,
-        fileAesKey: derived.aesKeyBytes,
-      );
-      Uint8List? captured;
-      try {
-        captured = await _frameCapturer(session.streamUri.toString());
-      } finally {
-        try {
-          await session.dispose();
-        } catch (_) {}
-      }
-      if (captured == null || captured.isEmpty || _disposed) {
-        if (kDebugMode) {
-          debugPrint(
-            '[OfflineThumb] enc capture empty chat=${file.chatId} msg=${file.messageId}',
-          );
-        }
-        return null;
-      }
+      if (sessionChanged()) return null;
+      final captured = capture != null
+          ? await capture()
+          : await _captureEncryptedFrame(offlineFile, derived.aesKeyBytes);
+      if (captured == null || !await _isImage(captured)) return null;
+      if (!await _keyService.isUnlocked() || sessionChanged()) return null;
 
       final sealed = await _encryptThumb(captured, thumbKey);
+      if (sessionChanged()) return null;
       await _writeAtomic(thumbFile, sealed);
 
-      if (await _keyService.isUnlocked() && !_disposed) {
+      if (await _keyService.isUnlocked() && !sessionChanged()) {
         _ramEncrypted[key] = Uint8List.fromList(captured);
         notifyListeners();
         return _ramEncrypted[key];
@@ -274,23 +318,40 @@ class OfflineThumbnailService extends ChangeNotifier {
     }
   }
 
+  Future<Uint8List?> _captureEncryptedFrame(File file, Uint8List key) async {
+    final session = await EncryptedVideoProxyServer.startSession(
+      encryptedFile: file,
+      fileAesKey: key,
+    );
+    try {
+      return await _frameCapturer(session.streamUri.toString());
+    } finally {
+      await session.dispose();
+    }
+  }
+
   Future<Uint8List?> _loadOrGeneratePlainVideo(
     File offlineFile,
     String key,
+    PlaybackFrameCapturer? capture,
   ) async {
     final thumbFile = File(p.join(_thumbRootDir, '$key.jpg'));
     if (thumbFile.existsSync()) {
       final bytes = await thumbFile.readAsBytes();
-      if (bytes.isNotEmpty && !_disposed) {
+      if (await _isImage(bytes) && !_disposed) {
         _ramPlain[key] = bytes;
         notifyListeners();
         return bytes;
       }
     }
 
-    final captured = await _frameCapturer('file://${offlineFile.path}');
-    if (captured == null || captured.isEmpty || _disposed) return null;
+    if (_disposed) return null;
+    final captured = capture != null
+        ? await capture()
+        : await _frameCapturer('file://${offlineFile.path}');
+    if (captured == null || !await _isImage(captured) || _disposed) return null;
     await _writeAtomic(thumbFile, captured);
+    if (_disposed) return null;
     _ramPlain[key] = captured;
     notifyListeners();
     return captured;
@@ -318,70 +379,6 @@ class OfflineThumbnailService extends ChangeNotifier {
       return firstPage;
     } finally {
       await book.close();
-    }
-  }
-
-  /// Persists a thumbnail captured live during playback (e.g. from
-  /// `VideoPlayerScreen`) so thumbnails always populate even if background
-  /// frame capture timed out.
-  ///
-  /// When [isEncrypted] is `true`, the bytes are sealed with AES-256-GCM to
-  /// `<chatId>_<messageId>.tvthumb` using the video's HKDF-derived thumb key;
-  /// no plaintext thumbnail ever touches disk.
-  Future<void> saveCapturedThumbnail({
-    required int chatId,
-    required int messageId,
-    required String offlinePath,
-    required bool isEncrypted,
-    required Uint8List jpegBytes,
-  }) async {
-    if (_disposed || jpegBytes.isEmpty) return;
-    final key = _keyOf(chatId, messageId);
-    if (!isEncrypted) {
-      final thumbFile = File(p.join(_thumbRootDir, '$key.jpg'));
-      await _writeAtomic(thumbFile, jpegBytes);
-      if (_disposed) return;
-      _ramPlain[key] = Uint8List.fromList(jpegBytes);
-      notifyListeners();
-      return;
-    }
-
-    final unlocked = await _keyService.isUnlocked();
-    _isVaultUnlocked = unlocked;
-    if (!unlocked || _disposed) return;
-
-    final offlineFile = File(offlinePath);
-    if (!offlineFile.existsSync()) return;
-
-    TvencHeader header;
-    final raf = await offlineFile.open();
-    try {
-      header = await TvencCipher.readHeader(raf);
-    } finally {
-      await raf.close();
-    }
-
-    final derived = await _keyService.tryResolveFileKeyForHeader(header);
-    if (derived == null) return;
-
-    Uint8List? thumbKey;
-    try {
-      thumbKey = await _deriveThumbKey(derived.aesKeyBytes);
-      final sealed = await _encryptThumb(jpegBytes, thumbKey);
-      final thumbFile = File(p.join(_thumbRootDir, '$key.tvthumb'));
-      await _writeAtomic(thumbFile, sealed);
-
-      if (await _keyService.isUnlocked() && !_disposed) {
-        _ramEncrypted[key] = Uint8List.fromList(jpegBytes);
-        notifyListeners();
-      } else if (kDebugMode) {
-        debugPrint(
-          '[OfflineThumb] save skipped locked chat=$chatId msg=$messageId',
-        );
-      }
-    } finally {
-      _zeroBytes(derived.aesKeyBytes);
-      if (thumbKey != null) _zeroBytes(thumbKey);
     }
   }
 

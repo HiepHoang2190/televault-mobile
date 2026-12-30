@@ -5,6 +5,57 @@ import 'package:televault/services/transfer_service.dart';
 
 void main() {
   group('TransferQueue (logic thuần)', () {
+    test('cancel releases a slot, ignores late progress and never retries', () async {
+      final q = TransferQueue(maxConcurrent: 1, baseBackoff: Duration.zero);
+      addTearDown(q.dispose);
+      final gate = Completer<void>();
+      var attempts = 0;
+      final task = TransferTask(
+        id: 'a', kind: TransferKind.upload, label: 'a',
+        run: (report) async {
+          attempts++;
+          report(.25);
+          await gate.future;
+          report(1);
+          throw Exception('late');
+        },
+      );
+      final first = q.add(task);
+      final next = q.add(TransferTask(
+        id: 'b', kind: TransferKind.download, label: 'b', run: (_) async {},
+      ));
+      q.cancel(task.id);
+      expect(task.status, TransferStatus.cancelled);
+      await Future.wait([first, next]).timeout(const Duration(seconds: 1));
+      gate.complete();
+      await Future<void>.delayed(Duration.zero);
+      expect(task.lastProgress, .25);
+      expect(task.status, TransferStatus.cancelled);
+      expect(attempts, 1);
+      expect(q.tasks.last.status, TransferStatus.done);
+    });
+
+    test('cancelKind stops retry delay, waiting and restored tasks of one kind', () async {
+      final q = TransferQueue(maxConcurrent: 1, baseBackoff: const Duration(hours: 1));
+      addTearDown(q.dispose);
+      final running = q.add(TransferTask(
+        id: 'a', kind: TransferKind.upload, label: 'a',
+        run: (_) async => throw Exception('retry'),
+      ));
+      final waiting = q.add(TransferTask(
+        id: 'b', kind: TransferKind.upload, label: 'b', run: (_) async => fail('ran'),
+      ));
+      q.restorePaused(TransferTask(
+        id: 'c', kind: TransferKind.upload, label: 'c', run: (_) async => fail('ran'),
+      ));
+      await Future<void>.delayed(Duration.zero);
+      q.pauseKind(TransferKind.upload);
+      q.cancelKind(TransferKind.upload);
+      expect(q.tasks.map((t) => t.status), everyElement(TransferStatus.cancelled));
+      expect(q.isKindPaused(TransferKind.upload), isFalse);
+      await Future.wait([running, waiting]).timeout(const Duration(seconds: 1));
+    });
+
     test('runs at most maxConcurrent tasks', () async {
       var running = 0, peak = 0;
       final q = TransferQueue(maxConcurrent: 2);

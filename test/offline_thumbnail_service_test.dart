@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:archive/archive.dart';
@@ -56,11 +58,12 @@ final Uint8List _kSamplePng = Uint8List.fromList(<int>[
   0x42, 0x60, 0x82,
 ]);
 
-final Uint8List _kFakeJpeg = Uint8List.fromList(<int>[
-  0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46,
-  ...List<int>.generate(64, (i) => (i * 7 + 13) & 0xFF),
-  0xFF, 0xD9,
-]);
+// A decodable 1x1 grayscale JPEG.
+final _kSampleJpeg = base64Decode(
+  '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRof'
+  'Hh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAAB'
+  'AAAAAAAAAAAAAAAAAAAAB//EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8Af3//2Q==',
+);
 
 void main() {
   late Directory tempDir;
@@ -138,7 +141,7 @@ void main() {
         frameCapturer: (uri) async {
           captureCount++;
           expect(uri, startsWith('http://127.0.0.1:'));
-          return _kFakeJpeg;
+          return _kSampleJpeg;
         },
       );
       addTearDown(svc.dispose);
@@ -151,7 +154,7 @@ void main() {
       // Unlock session.
       await keyService.savePassphrase(passphrase, primaryChatId: chatId);
       final first = await svc.requestThumbnail(record);
-      expect(first, equals(_kFakeJpeg));
+      expect(first, equals(_kSampleJpeg));
       expect(captureCount, 1);
 
       // Verify disk file is encrypted (.tvthumb) with no raw JPEG header.
@@ -171,7 +174,7 @@ void main() {
       // Re-unlock -> decrypts from .tvthumb WITHOUT calling frameCapturer again!
       await keyService.savePassphrase(passphrase, primaryChatId: chatId);
       final second = await svc.requestThumbnail(record);
-      expect(second, equals(_kFakeJpeg));
+      expect(second, equals(_kSampleJpeg));
       expect(captureCount, 1);
     },
   );
@@ -188,7 +191,7 @@ void main() {
       final svc = OfflineThumbnailService(
         thumbRootDir: thumbDir.path,
         keyService: keyService,
-        frameCapturer: (_) async => _kFakeJpeg,
+        frameCapturer: (_) async => _kSampleJpeg,
       );
       addTearDown(svc.dispose);
       await keyService.unlockHeaderWithPassphrase(
@@ -197,7 +200,7 @@ void main() {
         rememberInKeychain: true,
       );
 
-      expect(await svc.requestThumbnail(record), equals(_kFakeJpeg));
+      expect(await svc.requestThumbnail(record), equals(_kSampleJpeg));
       expect(
         File(p.join(thumbDir.path, '${chatId}_11.tvthumb')).existsSync(),
         isTrue,
@@ -247,12 +250,12 @@ void main() {
       frameCapturer: (uri) async {
         captureCount++;
         expect(uri, startsWith('file://'));
-        return _kFakeJpeg;
+        return _kSampleJpeg;
       },
     );
     addTearDown(svc.dispose);
 
-    expect(await svc.requestThumbnail(videoRec), equals(_kFakeJpeg));
+    expect(await svc.requestThumbnail(videoRec), equals(_kSampleJpeg));
     expect(captureCount, 1);
     expect(File(p.join(thumbDir.path, '${chatId}_20.jpg')).existsSync(), isTrue);
 
@@ -267,7 +270,258 @@ void main() {
   });
 
   test(
-    'saveCapturedThumbnail persists plain .jpg and encrypted .tvthumb cleanly',
+    'replaying an encrypted video preserves the original thumbnail',
+    () async {
+      final record = await createEncryptedVideoRecord(32);
+      await keyService.savePassphrase(passphrase, primaryChatId: chatId);
+      final svc = OfflineThumbnailService(
+        thumbRootDir: thumbDir.path,
+        keyService: keyService,
+      );
+      addTearDown(svc.dispose);
+      var captures = 0;
+      Future<void> play() => svc.ensurePlaybackThumbnail(
+        chatId: chatId,
+        messageId: 32,
+        offlinePath: record.offlinePath,
+        isEncrypted: true,
+        capture: () async {
+          captures++;
+          return _kSamplePng;
+        },
+      );
+      await play();
+      final cache = File(p.join(thumbDir.path, '${chatId}_32.tvthumb'));
+      final original = await cache.readAsBytes();
+      await play();
+      keyService.lockSession();
+      await play();
+      expect(svc.getCachedBytes(record, isVaultUnlocked: true), isNull);
+      await keyService.savePassphrase(passphrase, primaryChatId: chatId);
+      await play();
+      expect(captures, 1);
+      expect(svc.getCachedBytes(record, isVaultUnlocked: true), _kSamplePng);
+      expect(await cache.readAsBytes(), original);
+      await svc.removeThumbnail(chatId, 32);
+      await play();
+      expect(captures, 2);
+
+      keyService.lockSession();
+      await play();
+      await cache.writeAsBytes(List<int>.filled(64, 0));
+      await keyService.savePassphrase(passphrase, primaryChatId: chatId);
+      await play();
+      expect(captures, 3);
+      expect(svc.getCachedBytes(record, isVaultUnlocked: true), _kSamplePng);
+    },
+  );
+
+  Future<OfflineFileRecord> plainVideo() async {
+    final video = File(p.join(tempDir.path, 'video.mp4'));
+    await video.writeAsBytes([1, 2, 3]);
+    return OfflineFileRecord(
+      chatId: chatId,
+      messageId: 33,
+      vaultTitle: 'Vault',
+      vaultPath: '/video.mp4',
+      displayName: 'video.mp4',
+      offlinePath: video.path,
+      size: 3,
+      sha256: '',
+      kind: ViewerKind.video,
+      downloadedAt: DateTime.utc(2026, 12, 30),
+    );
+  }
+
+  test('regenerates a nonempty but undecodable plain thumbnail', () async {
+    final record = await plainVideo();
+    await thumbDir.create();
+    final cache = File(p.join(thumbDir.path, '${chatId}_33.jpg'));
+    await cache.writeAsBytes([0xff, 0xd8, 0xff, 0xd9]);
+    final svc = OfflineThumbnailService(
+      thumbRootDir: thumbDir.path,
+      keyService: keyService,
+      frameCapturer: (_) async => _kSamplePng,
+    );
+    addTearDown(svc.dispose);
+    expect(await svc.requestThumbnail(record), _kSamplePng);
+    expect(await cache.readAsBytes(), _kSamplePng);
+  });
+
+  test('playback reuses the plain thumbnail across service restarts', () async {
+    final record = await plainVideo();
+    var captures = 0;
+    for (var i = 0; i < 2; i++) {
+      final svc = OfflineThumbnailService(
+        thumbRootDir: thumbDir.path,
+        keyService: keyService,
+      );
+      addTearDown(svc.dispose);
+      await svc.ensurePlaybackThumbnail(
+        chatId: chatId,
+        messageId: record.messageId,
+        offlinePath: record.offlinePath,
+        isEncrypted: false,
+        capture: () async {
+          captures++;
+          return _kSamplePng;
+        },
+      );
+      expect(svc.getCachedBytes(record, isVaultUnlocked: false), _kSamplePng);
+    }
+    expect(captures, 1);
+  });
+
+  for (final succeeds in [true, false]) {
+    test(
+      succeeds
+          ? 'playback reuses a concurrent Downloads capture'
+          : 'playback retries a failed Downloads capture',
+      () async {
+        final record = await plainVideo();
+        final pending = Completer<Uint8List?>();
+        final started = Completer<void>();
+        var captures = 0;
+        final svc = OfflineThumbnailService(
+          thumbRootDir: thumbDir.path,
+          keyService: keyService,
+          frameCapturer: (_) {
+            started.complete();
+            return pending.future;
+          },
+        );
+        addTearDown(svc.dispose);
+        final download = svc.requestThumbnail(record);
+        await started.future;
+        final playback = svc.ensurePlaybackThumbnail(
+          chatId: chatId,
+          messageId: record.messageId,
+          offlinePath: record.offlinePath,
+          isEncrypted: false,
+          capture: () async {
+            captures++;
+            return _kSamplePng;
+          },
+        );
+        pending.complete(succeeds ? _kSamplePng : null);
+        await download;
+        await playback;
+        expect(captures, succeeds ? 0 : 1);
+        expect(svc.getCachedBytes(record, isVaultUnlocked: false), _kSamplePng);
+      },
+    );
+  }
+
+  test('a reopened player can replace a cancelled capture', () async {
+    final record = await plainVideo();
+    final svc = OfflineThumbnailService(
+      thumbRootDir: thumbDir.path,
+      keyService: keyService,
+    );
+    addTearDown(svc.dispose);
+    final pending = Completer<Uint8List?>();
+    final started = Completer<void>();
+    Future<void> play(PlaybackFrameCapturer capture) =>
+        svc.ensurePlaybackThumbnail(
+          chatId: chatId,
+          messageId: record.messageId,
+          offlinePath: record.offlinePath,
+          isEncrypted: false,
+          capture: capture,
+        );
+    final closing = play(() {
+      started.complete();
+      return pending.future;
+    });
+    await started.future;
+    final reopened = play(() async => _kSampleJpeg);
+    pending.complete(null);
+    await Future.wait([closing, reopened]);
+    expect(svc.getCachedBytes(record, isVaultUnlocked: false), _kSampleJpeg);
+  });
+
+  test('pending playback does not block other downloads', () async {
+    final record = await plainVideo();
+    final pending = Completer<Uint8List?>();
+    final started = Completer<void>();
+    final svc = OfflineThumbnailService(
+      thumbRootDir: thumbDir.path,
+      keyService: keyService,
+      frameCapturer: (_) async => _kSampleJpeg,
+    );
+    addTearDown(svc.dispose);
+    final playback = svc.ensurePlaybackThumbnail(
+      chatId: chatId,
+      messageId: record.messageId,
+      offlinePath: record.offlinePath,
+      isEncrypted: false,
+      capture: () {
+        started.complete();
+        return pending.future;
+      },
+    );
+    await started.future;
+    try {
+      final other = record.copyWith(messageId: 35);
+      final result = await svc
+          .requestThumbnail(other)
+          .timeout(const Duration(seconds: 2));
+      expect(result, _kSampleJpeg);
+    } finally {
+      pending.complete(null);
+      await playback;
+    }
+  });
+
+  test('Downloads retries after a lock and unlock during capture', () async {
+    final record = await createEncryptedVideoRecord(36);
+    await keyService.savePassphrase(passphrase, primaryChatId: chatId);
+    final pending = Completer<Uint8List?>();
+    final started = Completer<void>();
+    final svc = OfflineThumbnailService(
+      thumbRootDir: thumbDir.path,
+      keyService: keyService,
+      frameCapturer: (_) async {
+        if (started.isCompleted) return _kSampleJpeg;
+        started.complete();
+        return pending.future;
+      },
+    );
+    addTearDown(svc.dispose);
+    final previous = svc.requestThumbnail(record);
+    await started.future;
+    keyService.lockSession();
+    await keyService.savePassphrase(passphrase, primaryChatId: chatId);
+    final current = svc.requestThumbnail(record);
+    pending.complete(_kSamplePng);
+    expect(await previous, isNull);
+    expect(await current, _kSampleJpeg);
+  });
+
+  test('locking during playback capture discards the pending image', () async {
+    final record = await createEncryptedVideoRecord(34);
+    await keyService.savePassphrase(passphrase, primaryChatId: chatId);
+    final svc = OfflineThumbnailService(
+      thumbRootDir: thumbDir.path,
+      keyService: keyService,
+    );
+    addTearDown(svc.dispose);
+    await svc.ensurePlaybackThumbnail(
+      chatId: chatId,
+      messageId: record.messageId,
+      offlinePath: record.offlinePath,
+      isEncrypted: true,
+      capture: () async {
+        keyService.lockSession();
+        return _kSamplePng;
+      },
+    );
+    expect(svc.getCachedBytes(record, isVaultUnlocked: true), isNull);
+    expect(thumbDir.existsSync(), isFalse);
+  });
+
+  test(
+    'ensurePlaybackThumbnail persists plain .jpg and encrypted .tvthumb cleanly',
     () async {
       final encRecord = await createEncryptedVideoRecord(30);
       final plainVideo = File(p.join(tempDir.path, 'live_plain.mp4'));
@@ -293,26 +547,26 @@ void main() {
       addTearDown(svc.dispose);
 
       // Plain save works regardless of lock state.
-      await svc.saveCapturedThumbnail(
+      await svc.ensurePlaybackThumbnail(
         chatId: chatId,
         messageId: 31,
         offlinePath: plainVideo.path,
         isEncrypted: false,
-        jpegBytes: _kFakeJpeg,
+        capture: () async => _kSampleJpeg,
       );
       expect(File(p.join(thumbDir.path, '${chatId}_31.jpg')).existsSync(), isTrue);
       expect(
         svc.getCachedBytes(plainRecord, isVaultUnlocked: false),
-        equals(_kFakeJpeg),
+        equals(_kSampleJpeg),
       );
 
       // Encrypted save while locked must be a no-op (no plaintext leak).
-      await svc.saveCapturedThumbnail(
+      await svc.ensurePlaybackThumbnail(
         chatId: chatId,
         messageId: 30,
         offlinePath: encRecord.offlinePath,
         isEncrypted: true,
-        jpegBytes: _kFakeJpeg,
+        capture: () async => _kSampleJpeg,
       );
       expect(
         File(p.join(thumbDir.path, '${chatId}_30.tvthumb')).existsSync(),
@@ -321,12 +575,12 @@ void main() {
 
       // Unlock and save encrypted thumbnail -> writes .tvthumb, no .jpg.
       await keyService.savePassphrase(passphrase, primaryChatId: chatId);
-      await svc.saveCapturedThumbnail(
+      await svc.ensurePlaybackThumbnail(
         chatId: chatId,
         messageId: 30,
         offlinePath: encRecord.offlinePath,
         isEncrypted: true,
-        jpegBytes: _kFakeJpeg,
+        capture: () async => _kSampleJpeg,
       );
       final tvthumb = File(p.join(thumbDir.path, '${chatId}_30.tvthumb'));
       expect(tvthumb.existsSync(), isTrue);
@@ -337,7 +591,7 @@ void main() {
       expect(File(p.join(thumbDir.path, '${chatId}_30.jpg')).existsSync(), isFalse);
       expect(
         svc.getCachedBytes(encRecord, isVaultUnlocked: true),
-        equals(_kFakeJpeg),
+        equals(_kSampleJpeg),
       );
     },
   );
@@ -357,7 +611,7 @@ void main() {
           attempts++;
           expect(uri, startsWith('http://127.0.0.1:'));
           if (attempts == 1) return null;
-          return _kFakeJpeg;
+          return _kSampleJpeg;
         },
       );
       svc.addListener(() => notifications++);
@@ -374,7 +628,7 @@ void main() {
       // Subsequent retry succeeds, writes .tvthumb, caches in RAM, and notifies.
       final notificationsBefore = notifications;
       final retried = await svc.requestThumbnail(encRecord);
-      expect(retried, equals(_kFakeJpeg));
+      expect(retried, equals(_kSampleJpeg));
       expect(attempts, 2);
       expect(
         File(p.join(thumbDir.path, '${chatId}_40.tvthumb')).existsSync(),
@@ -382,7 +636,7 @@ void main() {
       );
       expect(
         svc.getCachedBytes(encRecord, isVaultUnlocked: true),
-        equals(_kFakeJpeg),
+        equals(_kSampleJpeg),
       );
       expect(notifications, greaterThan(notificationsBefore));
     },
@@ -459,7 +713,7 @@ void main() {
           final args = call.arguments as Map<Object?, Object?>;
           capturedUri = args['uri'] as String?;
           capturedMaxSide = args['maxSide'] as int?;
-          return _kFakeJpeg;
+          return _kSampleJpeg;
         }
         return null;
       });
@@ -472,7 +726,7 @@ void main() {
         'http://127.0.0.1:45678/stream/token/secret.mp4',
         maxSide: 384,
       );
-      expect(res, equals(_kFakeJpeg));
+      expect(res, equals(_kSampleJpeg));
       expect(capturedUri, 'http://127.0.0.1:45678/stream/token/secret.mp4');
       expect(capturedMaxSide, 384);
     },

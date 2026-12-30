@@ -40,7 +40,6 @@ import '../utils/cover_picker.dart';
 import '../utils/entry_name.dart';
 import '../utils/file_viewer_kind.dart';
 import '../utils/random_filename.dart';
-import '../utils/search_history.dart';
 import '../utils/trash.dart';
 import '../widgets/app_ui_components.dart';
 import '../widgets/app_update_banner.dart';
@@ -56,6 +55,8 @@ import '../widgets/text_prompt_dialog.dart';
 import '../widgets/upload_activity_panel.dart';
 import '../widgets/vault_menu_sheet.dart';
 import '../widgets/vault_rescan_dialog.dart';
+import '../widgets/vault_search_history.dart';
+import '../widgets/vault_transfer_progress_bar.dart';
 import 'browser_screen.dart';
 import 'downloads_screen.dart';
 import 'preview_screen.dart';
@@ -244,19 +245,23 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     }
   }
 
+  void _prepareVaultSwitch() {
+    FocusManager.instance.primaryFocus?.unfocus();
+    _driveUi.resetForVaultSwitch();
+  }
+
   Future<void> _switchOwnedVault(int chatId) async {
     final session = context.read<SessionProvider>();
     final settings = context.read<AppSettingsProvider>();
     if (chatId == session.activeVaultChatId &&
         (chatId == session.primaryVaultChatId || _vaultProvider.syncing)) {
-      _driveUi.clearSearch();
-      _driveUi.clearSelection();
-      _driveUi.setSection(DriveSection.vault);
+      _prepareVaultSwitch();
       return;
     }
     final gen = ++_switchGeneration;
     try {
       if (chatId == session.primaryVaultChatId) {
+        _prepareVaultSwitch();
         session.activatePrimaryVault();
         _bindActiveChannelListener(session);
         await _vaultProvider.switchVault(
@@ -264,10 +269,6 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           chatId: chatId,
           title: session.primaryVaultTitle,
         );
-        if (!mounted || gen != _switchGeneration) return;
-        _driveUi.clearSearch();
-        _driveUi.clearSelection();
-        _driveUi.setSection(DriveSection.vault);
       } else {
         final owned = await _sharedVaultManager.openOwnedVault(
           chatId,
@@ -290,6 +291,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                 .firstOrNull
                 ?.title ??
             'Vault $chatId';
+        _prepareVaultSwitch();
         session.activateOwnedVault(
           vaultService: owned.vault,
           channelService: owned.channel,
@@ -302,9 +304,6 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           title: title,
         );
         if (!mounted || gen != _switchGeneration) return;
-        _driveUi.clearSearch();
-        _driveUi.clearSelection();
-        _driveUi.setSection(DriveSection.vault);
         if (owned.needsScan) {
           unawaited(_syncOwnedVaultInBackground(chatId, gen));
         }
@@ -745,6 +744,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     final folderName = folderExportName(folderPath);
     if (!mounted) return;
 
+    final controller = FolderExportController(vault.queue);
     final progress = ValueNotifier<String>(settings.t('save_folder_preparing'));
     var dialogOpen = true;
     BuildContext? dialogCtx;
@@ -767,6 +767,12 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           valueListenable: progress,
           builder: (_, msg, __) => AlertDialog(
             title: Text(settings.t('save_folder_title', {'name': folderName})),
+            actions: [
+              TextButton(
+                onPressed: controller.cancel,
+                child: Text(settings.t('action_cancel')),
+              ),
+            ],
             content: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -787,6 +793,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
     try {
       final result = await exportVaultFolder(
+        controller: controller,
         db: session.accountDb,
         vault: vault,
         folderPrefix: folderPath,
@@ -842,6 +849,37 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     await _saveFileFrom(e, vault: sharedVault);
   }
 
+  Future<void> _showDownloadProgress(TransferTask task, Future<void> done) async {
+    if (!mounted) return done;
+    final settings = context.read<AppSettingsProvider>();
+    final queue = context.read<SessionProvider>().queue;
+    final navigator = Navigator.of(context, rootNavigator: true);
+    final route = DialogRoute<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => AlertDialog(
+        title: Text(settings.t('downloading_title', {'name': task.label})),
+        content: StreamBuilder<double>(
+          stream: task.progress,
+          initialData: task.lastProgress > 0 ? task.lastProgress : null,
+          builder: (_, s) => LinearProgressIndicator(value: s.data),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => queue.cancel(task.id),
+            child: Text(settings.t('action_cancel')),
+          ),
+        ],
+      ),
+    );
+    unawaited(navigator.push(route));
+    try {
+      await done;
+    } finally {
+      if (navigator.mounted && route.isActive) navigator.removeRoute(route);
+    }
+  }
+
   Future<void> _saveFileFrom(
     VaultEntry e, {
     required VaultService vault,
@@ -849,41 +887,6 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     final session = context.read<SessionProvider>();
     final settings = context.read<AppSettingsProvider>();
     if (!mounted) return;
-
-    Future<void> Function(TransferTask task, Future<void> done) downloadUi() {
-      return (task, done) async {
-        if (!mounted) return;
-        var dialogOpen = true;
-        BuildContext? dialogCtx;
-        showDialog<void>(
-          context: context,
-          barrierDismissible: false,
-          builder: (ctx) {
-            dialogCtx = ctx;
-            return AlertDialog(
-              title: Text(settings.t('downloading_title', {'name': e.name})),
-              content: StreamBuilder<double>(
-                stream: task.progress,
-                builder: (_, s) => LinearProgressIndicator(value: s.data),
-              ),
-            );
-          },
-        ).whenComplete(() {
-          dialogOpen = false;
-          dialogCtx = null;
-        });
-        try {
-          await done;
-        } finally {
-          final ctx = dialogCtx;
-          if (dialogOpen && ctx != null && ctx.mounted) {
-            dialogOpen = false;
-            dialogCtx = null;
-            Navigator.of(ctx).pop();
-          }
-        }
-      };
-    }
 
     try {
       String? dest;
@@ -942,7 +945,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             var localPath = e.localPath ?? await vault.readLocalPath(e.messageId);
             if (localPath == null || !File(localPath).existsSync()) {
               final (task, done) = vault.enqueueDownload(e);
-              await downloadUi()(task, done);
+              await _showDownloadProgress(task, done);
+              task.throwIfCancelled();
               localPath = await vault.readLocalPath(e.messageId);
             }
             if (localPath == null || !File(localPath).existsSync()) {
@@ -958,7 +962,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             entry: e,
             mode: mode,
             fileAesKey: fileAesKey,
-            onDownloading: downloadUi(),
+            onDownloading: _showDownloadProgress,
           );
         } finally {
           fileAesKey?.fillRange(0, fileAesKey.length, 0);
@@ -968,13 +972,15 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           db: session.accountDb,
           vault: vault,
           entry: e,
-          onDownloading: downloadUi(),
+          onDownloading: _showDownloadProgress,
         );
       }
       if (!mounted || dest == null) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(settings.t('saved_to', {'dest': dest}))),
       );
+    } on TransferCancelledException {
+      return;
     } catch (err) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1229,6 +1235,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           content: Text(settings.t('offline_pinned_snack', {'name': e.name})),
         ),
       );
+    } on TransferCancelledException {
+      return;
     } catch (err) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1383,36 +1391,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     if (localPath == null || !File(localPath).existsSync()) {
       final (task, done) = vault.enqueueDownload(e);
       if (!mounted) return;
-      var dialogOpen = true;
-      BuildContext? dialogCtx;
-      showDialog<void>(
-        context: context,
-        barrierDismissible: false,
-        builder: (ctx) {
-          dialogCtx = ctx;
-          return AlertDialog(
-            title: Text(settings.t('downloading_title', {'name': e.name})),
-            content: StreamBuilder<double>(
-              stream: task.progress,
-              builder: (_, s) => LinearProgressIndicator(value: s.data),
-            ),
-          );
-        },
-      ).whenComplete(() {
-        dialogOpen = false;
-        dialogCtx = null;
-      });
-      try {
-        await done;
-      } finally {
-        final ctx = dialogCtx;
-        if (dialogOpen && ctx != null && ctx.mounted) {
-          dialogOpen = false;
-          dialogCtx = null;
-          Navigator.of(ctx).pop();
-        }
-      }
-      if (!mounted) return;
+      await _showDownloadProgress(task, done);
+      if (!mounted || task.status == TransferStatus.cancelled) return;
       if (task.status == TransferStatus.failed) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(settings.t('download_failed', {'error': '${task.error ?? ''}'}))),
@@ -1512,18 +1492,36 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     }
   }
 
+  void _closeSearch() {
+    FocusManager.instance.primaryFocus?.unfocus();
+    final origin = _driveUi.searchOrigin;
+    _driveUi.closeSearch();
+    if (origin != null) {
+      _vaultProvider.goTo(origin.folder);
+      _vaultProvider.setScope(origin.scope);
+    }
+  }
+
   Widget _mainContent() {
     return Consumer2<DriveUiProvider, VaultProvider>(
       builder: (context, ui, vp, _) {
         final session = context.watch<SessionProvider>();
+        final vaultSearch = ui.section == DriveSection.vault &&
+            !isTrashOrInTrash(vp.currentFolder);
+        if (vaultSearch && ui.searchOpen && !ui.isSearching) {
+          return VaultSearchHistory(db: session.accountDb);
+        }
         if (ui.isSearching) {
           final inTrash = ui.section == DriveSection.vault &&
               isTrashOrInTrash(vp.currentFolder);
-          final foldersOnly = ui.section == DriveSection.vault &&
-              !inTrash &&
-              ui.searchFoldersOnly;
+          final foldersOnly = vaultSearch && ui.searchFoldersOnly;
           return SearchResultsBody(
+            // A refresh replaces allEntries, including after a manual rescan.
+            key: vaultSearch
+                ? ValueKey((ui.searchQuery, foldersOnly, ObjectKey(vp.allEntries)))
+                : null,
             query: ui.searchQuery,
+            vaultSearch: vaultSearch,
             searchScope: VaultSearchScope.allVault,
             foldersOnly: foldersOnly,
             inTrash: inTrash,
@@ -1534,15 +1532,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             onPinOffline: _pinFileOffline,
             onUnpinOffline: _unpinFileOffline,
             onOpenFolder: (folderPath) {
-              final q = ui.searchQuery.trim();
-              if (q.isNotEmpty) {
-                final db = session.accountDb;
-                unawaited(() async {
-                  final prev = await db.getSearchHistory();
-                  await db.setSearchHistory(addSearchHistory(prev, q));
-                }());
-              }
-              _driveUi.openFolderFromSearch();
+              FocusManager.instance.primaryFocus?.unfocus();
+              unawaited(rememberSearch(session.accountDb, ui.searchQuery));
+              ui.openFolderFromSearch(folderPath, vp.currentFolder, vp.scope);
               _vaultProvider.goTo(folderPath);
             },
           );
@@ -1594,6 +1586,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   }
 
   void _onTabSelected(String tabId, DriveUiProvider ui, VaultProvider vp) {
+    FocusManager.instance.primaryFocus?.unfocus();
     ui.clearSearch();
     ui.clearSelection();
     switch (tabId) {
@@ -1644,24 +1637,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         },
       );
     }
-    if (tabId == AppTabSettings.tabDownloads) {
-      return ListenableBuilder(
-        listenable: _offlineService,
-        builder: (context, _) {
-          final count = _offlineService.items.length;
-          return Badge(
-            isLabelVisible: count > 0,
-            label: Text('$count'),
-            child: Icon(
-              selected
-                  ? Icons.offline_pin_rounded
-                  : Icons.offline_pin_outlined,
-            ),
-          );
-        },
-      );
-    }
     return Icon(switch (tabId) {
+      AppTabSettings.tabDownloads =>
+        selected ? Icons.offline_pin_rounded : Icons.offline_pin_outlined,
       AppTabSettings.tabVault =>
         selected ? Icons.home_rounded : Icons.home_outlined,
       AppTabSettings.tabShared =>
@@ -1746,12 +1724,15 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               isWritableShared;
           final showFab = !wide &&
               ((ui.section == DriveSection.vault &&
-                      !ui.isSearching &&
+                      !ui.searchOpen &&
+                      ui.resultFolder == null &&
                       !isTrashOrInTrash(vp.currentFolder) &&
                       ui.selectedMessageIds.isEmpty) ||
-                  (isWritableShared && !ui.isSearching));
+                  (isWritableShared && !ui.searchOpen));
 
-          final canPopRoute = !ui.isSearching &&
+          final inResultFolder = ui.section == DriveSection.vault &&
+              vp.scope == BrowseScope.folders && vp.currentFolder == ui.resultFolder;
+          final canPopRoute = !ui.searchOpen && !inResultFolder &&
               ui.selectedMessageIds.isEmpty &&
               !(ui.section == DriveSection.vault &&
                   vp.scope == BrowseScope.folders &&
@@ -1766,8 +1747,15 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               if (didPop) return;
               if (ui.selectedMessageIds.isNotEmpty) {
                 ui.clearSelection();
-              } else if (ui.isSearching) {
-                ui.clearSearch();
+              } else if (ui.searchOpen) {
+                if (ui.section == DriveSection.vault &&
+                    !isTrashOrInTrash(vp.currentFolder)) {
+                  _closeSearch();
+                } else {
+                  ui.clearSearch();
+                }
+              } else if (inResultFolder) {
+                ui.openSearch();
               } else if (ui.section == DriveSection.vault &&
                   vp.scope == BrowseScope.folders &&
                   vp.currentFolder != '/' &&
@@ -1886,6 +1874,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                                     crossAxisAlignment: CrossAxisAlignment.stretch,
                                     children: [
                                       DriveTopBar(
+                                        onCloseSearch: _closeSearch,
+                                        ownedVaults: ownedVaults,
+                                        onSelectOwnedVault: _switchOwnedVault,
                                         showCompactMenuButton: compact,
                                         onCompactMenuPressed: () => showVaultMenuSheet(
                                           ctx,
@@ -1906,6 +1897,11 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                                         onPrefetchCoversPressed: _handlePrefetchCovers,
                                         prefetchCoversRunning: running,
                                       ),
+                                      if (_activeTabId(ui, vp) == AppTabSettings.tabVault)
+                                        VaultTransferProgressBar(
+                                          queue: queue,
+                                          onOpen: openTransfers,
+                                        ),
                                       CoverPrefetchProgressBar(
                                         progress: progress,
                                         onCancel: _coverCacheService.cancelPrefetch,

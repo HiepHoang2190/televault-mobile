@@ -182,7 +182,7 @@ void main() {
         .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 30)));
     await tester.pump();
 
-    // Tab 0: Vault — Row 1 BrowseScopeDropdown + Row 2 search capsule; no redundant root breadcrumb
+    // Tab 0: Vault picker, search and browse controls stay visible in an empty Vault
     expect(
       find.byKey(const ValueKey<String>('browse-scope-dropdown')),
       findsOneWidget,
@@ -406,7 +406,7 @@ void main() {
         .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 30)));
     await tester.pump();
 
-    // BrowseScopeDropdown is inside unified DriveTopBar Row 1 without overflow
+    // The scope selector stays available even when the vault is empty
     expect(
       find.byKey(const ValueKey<String>('browse-scope-dropdown')),
       findsOneWidget,

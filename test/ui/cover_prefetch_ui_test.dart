@@ -59,13 +59,14 @@ void main() {
     expect(cancelled, isTrue);
   });
 
-  testWidgets('DriveTopBar shows header-prefetch-covers-btn at 320x640 (1.2x) without overflow',
+  testWidgets('Vault utilities share the overflow menu at 320x640 (1.2x)',
       (tester) async {
     tester.view.physicalSize = const Size(320, 640);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
 
     var pressed = false;
+    var rescanned = false;
     final settings = AppSettingsProvider();
     final ui = DriveUiProvider();
 
@@ -87,7 +88,7 @@ void main() {
             body: DriveTopBar(
               showCompactMenuButton: true,
               onCompactMenuPressed: () {},
-              onRescanPressed: () {},
+              onRescanPressed: () => rescanned = true,
               onPrefetchCoversPressed: () => pressed = true,
             ),
           ),
@@ -97,10 +98,24 @@ void main() {
     await tester.pump();
 
     final btn = find.byKey(const ValueKey<String>('header-prefetch-covers-btn'));
+    final rescan = find.byKey(const ValueKey('header-rescan-btn'));
+    final more = find.byKey(const ValueKey('header-vault-actions'));
+    expect(btn, findsNothing);
+    expect(rescan, findsNothing);
+    await tester.tap(more);
+    await tester.pumpAndSettle();
     expect(btn, findsOneWidget);
+    expect(rescan, findsOneWidget);
     expect(tester.takeException(), isNull);
 
     await tester.tap(btn);
+    await tester.pumpAndSettle();
     expect(pressed, isTrue);
+    expect(rescanned, isFalse);
+    await tester.tap(more);
+    await tester.pumpAndSettle();
+    await tester.tap(rescan);
+    await tester.pumpAndSettle();
+    expect(rescanned, isTrue);
   });
 }

@@ -109,28 +109,32 @@ class TransferTaskTile extends StatelessWidget {
   }
 
   Widget? _trailing(VaultService? vault, TransferTask task) {
-    if (task.status == TransferStatus.queued) {
-      return IconButton(
-        icon: const Icon(Icons.close, size: 18),
+    if (task.canCancel) {
+      final cancel = IconButton(
+        icon: const Icon(Icons.close_rounded, size: 20),
+        tooltip: settings.t('action_cancel'),
         onPressed: () => queue.cancel(task.id),
+      );
+      if (task.status != TransferStatus.paused) return cancel;
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          IconButton(
+            icon: const Icon(Icons.play_arrow_rounded, size: 20),
+            tooltip: settings.t('transfer_resume'),
+            onPressed: task.onResume ?? () => queue.startTask(task),
+          ),
+          cancel,
+        ],
       );
     }
     final onRetry =
         task.onRetry ?? (vault != null ? () => vault.retryTransfer(task) : null);
-    if (task.status == TransferStatus.failed && onRetry != null) {
+    if (task.canRetry && onRetry != null) {
       return IconButton(
         icon: const Icon(Icons.refresh, size: 18),
         tooltip: settings.t('transfer_retry'),
         onPressed: onRetry,
-      );
-    }
-    final onResume = task.onResume ??
-        (vault != null ? () => vault.resumeTransfer(task) : null);
-    if (task.status == TransferStatus.paused && onResume != null) {
-      return IconButton(
-        icon: const Icon(Icons.play_arrow, size: 18),
-        tooltip: settings.t('transfer_resume'),
-        onPressed: onResume,
       );
     }
     return null;
@@ -177,7 +181,9 @@ class TransferTaskTile extends StatelessWidget {
         );
       case TransferStatus.failed:
         return Text(
-          task.error?.toString() ?? settings.t('upload_status_failed'),
+          !task.restartable
+              ? settings.t('tvenc_upload_restart')
+              : task.error?.toString() ?? settings.t('upload_status_failed'),
           maxLines: 3,
           overflow: TextOverflow.ellipsis,
           style: theme.textTheme.bodySmall?.copyWith(color: cs.error),

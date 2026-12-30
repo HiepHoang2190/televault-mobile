@@ -461,13 +461,16 @@ class IndexDb {
     List<String> tags = const [],
     String? folderPrefix,
     bool directChildrenOnly = false,
+    bool namesOnly = false,
     bool includeTrash = false,
   }) async {
     final trimmedQuery = query?.trim();
     final hasQuery = trimmedQuery != null && trimmedQuery.isNotEmpty;
     if (!hasQuery && tags.isEmpty) return [];
 
-    final folderTags = await folderTagsIndex();
+    final folderTags = namesOnly && tags.isEmpty
+        ? const <String, List<String>>{}
+        : await folderTagsIndex();
     final all = await getAll();
     return _searchFilesInMemory(
       all,
@@ -476,6 +479,7 @@ class IndexDb {
       tags: tags,
       folderPrefix: folderPrefix,
       directChildrenOnly: directChildrenOnly,
+      namesOnly: namesOnly,
       includeTrash: includeTrash,
     );
   }
@@ -487,6 +491,7 @@ class IndexDb {
     List<String> tags = const [],
     String? folderPrefix,
     bool directChildrenOnly = false,
+    bool namesOnly = false,
     bool includeTrash = false,
   }) {
     final trimmedQuery = query?.trim();
@@ -521,7 +526,9 @@ class IndexDb {
 
     if (hasQuery) {
       results = results
-          .where((e) => entryMatchesSearch(e.path, effectiveTagsForPath(e.path, folderTags), trimmedQuery))
+          .where((e) => namesOnly
+              ? searchTextMatches(e.displayName, trimmedQuery)
+              : entryMatchesSearch(e.path, effectiveTagsForPath(e.path, folderTags), trimmedQuery))
           .toList();
     }
 
@@ -566,11 +573,14 @@ class IndexDb {
     required String query,
     String? folderPrefix,
     bool directChildrenOnly = false,
+    bool namesOnly = false,
     bool includeTrash = false,
   }) async {
     final trimmedQuery = query.trim();
     if (trimmedQuery.isEmpty) return const [];
-    final folderTags = await folderTagsIndex();
+    final folderTags = namesOnly
+        ? const <String, List<String>>{}
+        : await folderTagsIndex();
     final all = await getAll();
     return _searchFoldersInMemory(
       all,
@@ -578,6 +588,7 @@ class IndexDb {
       query: trimmedQuery,
       folderPrefix: folderPrefix,
       directChildrenOnly: directChildrenOnly,
+      namesOnly: namesOnly,
       includeTrash: includeTrash,
     );
   }
@@ -588,6 +599,7 @@ class IndexDb {
     required String query,
     String? folderPrefix,
     bool directChildrenOnly = false,
+    bool namesOnly = false,
     bool includeTrash = false,
   }) {
     final trimmedQuery = query.trim();
@@ -648,7 +660,7 @@ class IndexDb {
 
       final tagSet = <String>{};
       var tagFolder = path;
-      while (tagFolder != '/') {
+      while (!namesOnly && tagFolder != '/') {
         tagSet.addAll(folderTags[tagFolder] ?? const []);
         final t = tagFolder.substring(0, tagFolder.length - 1);
         final s = t.lastIndexOf('/');

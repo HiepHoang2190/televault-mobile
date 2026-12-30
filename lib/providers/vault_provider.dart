@@ -13,6 +13,8 @@ class VaultProvider extends ChangeNotifier {
   List<VaultEntry> _all = [];
   FolderListing listing = const FolderListing([], []);
   List<StoryFolder> _stories = const [];
+  // Only retain the current flat sort, shared by list and grid rebuilds.
+  ({VaultSortField field, SortDirection direction, FolderListing result})? _flatSort;
   final expandedFolders = <String>{};
   bool syncing = false;
   int scannedCount = 0;
@@ -40,6 +42,7 @@ class VaultProvider extends ChangeNotifier {
     scope = BrowseScope.folders;
     expandedFolders.clear();
     _all = [];
+    _flatSort = null;
     _stories = const [];
     listing = const FolderListing([], []);
     syncing = false;
@@ -112,6 +115,7 @@ class VaultProvider extends ChangeNotifier {
   }
 
   void _updateListing() {
+    _flatSort = null;
     switch (scope) {
       case BrowseScope.folders:
         listing = listFolder(_all, currentFolder);
@@ -141,8 +145,16 @@ class VaultProvider extends ChangeNotifier {
 
   FolderListing sortedListing(VaultSortField field, SortDirection direction) {
     if (scope == BrowseScope.files) {
-      final sortedFiles = sortVaultEntries(listing.files, field: field, direction: direction);
-      return FolderListing(const [], sortedFiles);
+      final cached = _flatSort;
+      if (cached != null && cached.field == field && cached.direction == direction) {
+        return cached.result;
+      }
+      final sorted = FolderListing(
+        const [],
+        sortVaultEntries(listing.files, field: field, direction: direction),
+      );
+      _flatSort = (field: field, direction: direction, result: sorted);
+      return sorted;
     }
     if (scope == BrowseScope.stories) {
       final sortedFolders = [...listing.folders]..sort((a, b) {

@@ -75,11 +75,26 @@ class _ProgressTracker {
   }
 }
 
+class TransferCancelledException implements Exception {
+  const TransferCancelledException();
+}
+
 class TransferTask {
   final String id;
   final TransferKind kind;
   final String label;
   TaskBody run;
+  /// False for work that requires a fresh user-supplied key after completion.
+  final bool restartable;
+  bool _committed = false;
+  bool get committed => _committed;
+  bool get canRetry => restartable && !_committed && status == TransferStatus.failed;
+
+  /// A confirmed send or verified file is now being published to the index.
+  void markCommitted() {
+    throwIfCancelled();
+    _committed = true;
+  }
 
   /// Metadata for retry / restore after app restart.
   final String? localPath;
@@ -94,6 +109,27 @@ class TransferTask {
 
   TransferStatus status = TransferStatus.queued;
   Object? error;
+  final _cancelled = Completer<void>();
+
+  bool get canCancel => !_committed && (status == TransferStatus.queued ||
+      status == TransferStatus.running || status == TransferStatus.paused);
+
+  void _cancel() {
+    if (!canCancel) return;
+    status = TransferStatus.cancelled;
+    _cancelled.complete();
+  }
+
+  void throwIfCancelled() {
+    if (status == TransferStatus.cancelled) throw const TransferCancelledException();
+  }
+
+  /// Stop waiting even if the underlying operation will only finish later.
+  Future<T> waitFor<T>(Future<T> operation) => Future.any([
+    operation,
+    _cancelled.future.then<T>((_) => throw const TransferCancelledException()),
+  ]);
+
   final _progress = StreamController<double>.broadcast();
   final _stats = StreamController<TransferProgressInfo>.broadcast();
   final _tracker = _ProgressTracker();
@@ -109,6 +145,7 @@ class TransferTask {
     required this.kind,
     required this.label,
     required this.run,
+    this.restartable = true,
     this.localPath,
     this.destPath,
     this.messageId,
@@ -120,7 +157,7 @@ class TransferTask {
   });
 
   void _report(double f, {int? bytesDone, int? bytesTotal}) {
-    if (_disposed) return;
+    if (_disposed || status != TransferStatus.running) return;
     lastProgress = f;
     if (!_progress.isClosed) _progress.add(f);
     final total = bytesTotal ?? totalBytes ?? 0;
@@ -155,7 +192,6 @@ class TransferQueue {
 
   final _waiting = <(TransferTask, Completer<void>)>[];
   final _activeCompleters = <Completer<void>>{};
-  final _activeDelays = <(Timer, Completer<void>)>{};
   final _pausedKinds = <TransferKind>{};
   DateTime? _floodWaitUntil;
   Timer? _floodTimer;
@@ -263,49 +299,48 @@ class TransferQueue {
     _floodWaitUntil = null;
   }
 
-  Future<void> _cancellableDelay(Duration duration) {
-    if (duration <= Duration.zero || _disposed) return Future.value();
+  Future<void> _cancellableDelay(TransferTask task, Duration duration) async {
+    if (duration <= Duration.zero || _disposed) return;
     final completer = Completer<void>();
-    late final Timer timer;
-    timer = Timer(duration, () {
-      _activeDelays.remove((timer, completer));
-      if (!completer.isCompleted) completer.complete();
-    });
-    _activeDelays.add((timer, completer));
-    return completer.future;
+    final timer = Timer(duration, completer.complete);
+    try {
+      await task.waitFor(completer.future);
+    } on TransferCancelledException {
+      // The retry loop checks the task state before starting another attempt.
+    } finally {
+      timer.cancel();
+    }
   }
 
-  /// Cancels all queued and paused tasks of [kind] without touching other directions.
   void cancelKind(TransferKind kind) {
     if (_disposed) return;
-    final toCancel = <(TransferTask, Completer<void>)>[];
+    _pausedKinds.remove(kind);
+    _cancelTasks(tasks.where((t) => t.kind == kind));
+  }
+
+  void cancel(String taskId) => _cancelTasks(tasks.where((t) => t.id == taskId));
+
+  void cancelGroup(Set<TransferTask> group) => _cancelTasks(tasks.where(group.contains));
+
+  void _cancelTasks(Iterable<TransferTask> selection) {
+    if (_disposed) return;
+    final targets = selection.where((t) => t.canCancel).toSet();
     _waiting.removeWhere((item) {
-      if (item.$1.kind == kind &&
-          (item.$1.status == TransferStatus.queued ||
-              item.$1.status == TransferStatus.paused)) {
-        toCancel.add(item);
-        return true;
-      }
-      return false;
+      if (!targets.contains(item.$1)) return false;
+      if (!item.$2.isCompleted) item.$2.complete();
+      return true;
     });
-    for (final (task, completer) in toCancel) {
-      task.status = TransferStatus.cancelled;
+    for (final task in targets) {
+      task._cancel();
       _notify(task);
-      if (!completer.isCompleted) completer.complete();
     }
-    for (final t in tasks) {
-      if (t.kind == kind && t.status == TransferStatus.paused) {
-        t.status = TransferStatus.cancelled;
-        _notify(t);
+    for (final kind in targets.map((t) => t.kind).toSet()) {
+      if (!tasks.any((t) => t.kind == kind && t.canCancel)) {
+        _pausedKinds.remove(kind);
       }
-    }
-    final hasRunningOfKind = tasks.any(
-      (t) => t.kind == kind && t.status == TransferStatus.running,
-    );
-    if (!hasRunningOfKind) {
-      _pausedKinds.remove(kind);
     }
     if (!changes.isClosed) changes.add(null);
+    _pump();
   }
 
   /// Retries all failed tasks of [kind].
@@ -313,7 +348,7 @@ class TransferQueue {
     if (_disposed) return;
     _pausedKinds.remove(kind);
     final failed = tasks
-        .where((t) => t.kind == kind && t.status == TransferStatus.failed)
+        .where((t) => t.kind == kind && t.canRetry)
         .toList();
     for (final t in failed) {
       if (t.onRetry != null) {
@@ -324,10 +359,32 @@ class TransferQueue {
     }
   }
 
-  Future<void> add(TransferTask task) {
+  Future<void> add(TransferTask task, {Future<void> Function()? prepare}) {
     if (_disposed) return Future.value();
-    final completer = Completer<void>();
     tasks.add(task);
+    if (prepare == null) return _schedule(task);
+    return _prepare(task, prepare);
+  }
+
+  Future<void> _prepare(TransferTask task, Future<void> Function() prepare) async {
+    // Make the task cancellable while its SQLite record is being created.
+    _notify(task);
+    try {
+      await prepare();
+    } catch (error) {
+      if (task.status == TransferStatus.cancelled) return;
+      task.error = error;
+      task.status = TransferStatus.failed;
+      _notify(task);
+      return;
+    }
+    if (task.status == TransferStatus.cancelled) return;
+    if (isKindPaused(task.kind)) task.status = TransferStatus.paused;
+    return _schedule(task);
+  }
+
+  Future<void> _schedule(TransferTask task) {
+    final completer = Completer<void>();
     _waiting.add((task, completer));
     _notify(task);
     _pump();
@@ -347,6 +404,7 @@ class TransferQueue {
   /// Bắt đầu task đã pause hoặc retry task failed (đã reset status).
   Future<void> startTask(TransferTask task) {
     if (_disposed) return Future.value();
+    if (task.status == TransferStatus.failed && !task.canRetry) return Future.value();
     final existingIdx = _waiting.indexWhere((item) => item.$1.id == task.id);
     if (existingIdx != -1) {
       final (existingTask, existingCompleter) = _waiting[existingIdx];
@@ -405,18 +463,6 @@ class TransferQueue {
     if (!changes.isClosed) changes.add(null);
   }
 
-  void cancel(String taskId) {
-    for (final (task, _) in _waiting) {
-      if (task.id == taskId &&
-          (task.status == TransferStatus.queued ||
-              task.status == TransferStatus.paused)) {
-        task.status = TransferStatus.cancelled;
-        _notify(task);
-      }
-    }
-    _pump();
-  }
-
   void clearFinished() {
     final toRemove = tasks
         .where((t) =>
@@ -444,11 +490,6 @@ class TransferQueue {
     _running = 0;
     _pausedKinds.clear();
     _clearFloodWait();
-    for (final (timer, completer) in _activeDelays.toList()) {
-      timer.cancel();
-      if (!completer.isCompleted) completer.complete();
-    }
-    _activeDelays.clear();
     while (_waiting.isNotEmpty) {
       final (task, completer) = _waiting.removeAt(0);
       if (task.status == TransferStatus.queued || task.status == TransferStatus.paused) {
@@ -465,7 +506,7 @@ class TransferQueue {
       t.onRetry = null;
       t.onResume = null;
       if (t.status == TransferStatus.running || t.status == TransferStatus.queued) {
-        t.status = TransferStatus.cancelled;
+        t._cancel();
       }
       if (t.status != TransferStatus.running) {
         t.dispose();
@@ -491,16 +532,6 @@ class TransferQueue {
   void _pump() {
     if (_disposed) return;
     while (_running < maxConcurrent && _waiting.isNotEmpty) {
-      // Remove any cancelled waiting items first.
-      final cancelledIdx = _waiting.indexWhere(
-        (item) => item.$1.status == TransferStatus.cancelled,
-      );
-      if (cancelledIdx != -1) {
-        final (_, completer) = _waiting.removeAt(cancelledIdx);
-        if (!completer.isCompleted) completer.complete();
-        continue;
-      }
-
       // Find next runnable queued task whose direction is not paused.
       final nextIdx = _waiting.indexWhere(
         (item) =>
@@ -522,7 +553,7 @@ class TransferQueue {
         }
         _running--;
         if (!_disposed) {
-          _notify(task);
+          if (task.status != TransferStatus.cancelled) _notify(task);
           _pump();
         }
       });
@@ -538,17 +569,21 @@ class TransferQueue {
         return;
       }
       try {
-        await task.run(task._report);
-        if (_disposed || taskEpoch != _epoch) {
+        await task.waitFor(task.run(task._report));
+        if (_disposed || taskEpoch != _epoch || task.status == TransferStatus.cancelled) {
           task.status = TransferStatus.cancelled;
           return;
         }
         task.status = TransferStatus.done;
         return;
       } catch (e) {
-        task.error = e;
-        if (_disposed || taskEpoch != _epoch) {
+        if (_disposed || taskEpoch != _epoch || task.status == TransferStatus.cancelled) {
           task.status = TransferStatus.cancelled;
+          return;
+        }
+        task.error = e;
+        if (task.committed) {
+          task.status = TransferStatus.failed;
           return;
         }
         final floodSec = parseFloodWaitSeconds(e);
@@ -557,7 +592,10 @@ class TransferQueue {
           if (floodSec > kFloodWaitPauseThresholdSeconds) {
             _setFloodWait(Duration(seconds: waitSec));
             pauseKind(task.kind);
-            task.status = TransferStatus.paused;
+            task.status = task.restartable ? TransferStatus.paused : TransferStatus.failed;
+            if (!task.restartable && !_waiting.any((item) => item.$1.kind == task.kind)) {
+              _pausedKinds.remove(task.kind);
+            }
             return;
           }
           if (attempt == maxAttempts) {
@@ -568,14 +606,14 @@ class TransferQueue {
               ? floodDelayOverride!(waitSec)
               : Duration(seconds: waitSec);
           _setFloodWait(delay);
-          await _cancellableDelay(delay);
+          await _cancellableDelay(task, delay);
           continue;
         }
         if (attempt == maxAttempts) {
           task.status = TransferStatus.failed;
           return;
         }
-        await _cancellableDelay(baseBackoff * attempt);
+        await _cancellableDelay(task, baseBackoff * attempt);
       }
     }
   }

@@ -33,6 +33,28 @@ abstract class TdSender {
   Future<Map<String, dynamic>> send(Map<String, dynamic> request);
 }
 
+/// TDLib shares a file download across all callers on the same client.
+/// Only the last caller can safely stop the native transfer.
+extension TdDownloadUsers on TdSender {
+  static final _users = Expando<Map<int, int>>();
+
+  void acquireDownload(int fileId) {
+    final users = _users[this] ??= <int, int>{};
+    users[fileId] = (users[fileId] ?? 0) + 1;
+  }
+
+  bool releaseDownload(int fileId) {
+    final users = _users[this]!;
+    final remaining = users[fileId]! - 1;
+    if (remaining == 0) {
+      users.remove(fileId);
+      return true;
+    }
+    users[fileId] = remaining;
+    return false;
+  }
+}
+
 Future<void> _tdWorkerMain(List<Object?> args) async {
   final mainSendPort = args[0] as SendPort;
   final activeClientsFilePath = args.length > 1 ? args[1] as String? : null;

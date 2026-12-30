@@ -52,28 +52,34 @@ class VaultService {
 
   TransferTask _attachTaskCallbacks(TransferTask task) {
     task.onStatusChange = _onTransferStatusChange;
-    task.onRetry = () => retryTransfer(task);
+    if (task.restartable) task.onRetry = () => retryTransfer(task);
     task.onResume = () => resumeTransfer(task);
     return task;
   }
 
   void _onTransferStatusChange(TransferTask task) {
-    if (task.status == TransferStatus.done &&
+    final finished = task.status == TransferStatus.done ||
+        task.status == TransferStatus.cancelled ||
+        (task.status == TransferStatus.failed && !task.canRetry);
+    if (finished &&
         task.kind == TransferKind.upload &&
         task.localPath != null) {
       unawaited(cleanupStagedFile(task.localPath!));
     }
     final pid = task.persistId;
     if (pid == null) return;
+    if (finished) {
+      unawaited(db.transferRemove(pid));
+      return;
+    }
     switch (task.status) {
-      case TransferStatus.done:
-        unawaited(db.transferRemove(pid));
       case TransferStatus.failed:
-      case TransferStatus.cancelled:
         unawaited(db.transferUpdate(pid,
             status: task.status.name, error: task.error?.toString()));
       case TransferStatus.running:
         unawaited(db.transferUpdate(pid, status: 'running'));
+      case TransferStatus.done:
+      case TransferStatus.cancelled:
       case TransferStatus.queued:
       case TransferStatus.paused:
         break;
@@ -435,8 +441,15 @@ class VaultService {
     ]);
   }
 
-  Future<String> _sha256Of(File file) async {
-    final digest = await sha256.bind(file.openRead()).first;
+  Stream<List<int>> _readFile(File file, TransferTask? task) {
+    return file.openRead().map((chunk) {
+      task?.throwIfCancelled();
+      return chunk;
+    });
+  }
+
+  Future<String> _sha256Of(File file, [TransferTask? task]) async {
+    final digest = await sha256.bind(_readFile(file, task)).first;
     return digest.toString();
   }
 
@@ -463,9 +476,9 @@ class VaultService {
     return actual == entry.sha256;
   }
 
-  Future<void> _verifyLocalSha256(File file, String expected) async {
+  Future<void> _verifyLocalSha256(File file, String expected, TransferTask task) async {
     if (expected.isEmpty) return;
-    final actual = await _sha256Of(file);
+    final actual = await _sha256Of(file, task);
     if (actual != expected) {
       throw Exception('SHA256 không khớp — file có thể bị hỏng (mong đợi $expected, nhận $actual)');
     }
@@ -487,27 +500,16 @@ class VaultService {
 
   (TransferTask, Future<void>) enqueueUpload(File local, String destPath) {
     final label = destPath.substring(destPath.lastIndexOf('/') + 1);
-    final task = _attachTaskCallbacks(TransferTask(
+    late final TransferTask task;
+    task = _attachTaskCallbacks(TransferTask(
       id: 'up:${chatId}_${DateTime.now().microsecondsSinceEpoch}_${++_taskSeq}',
       kind: TransferKind.upload,
       label: label,
       localPath: local.path,
       destPath: destPath,
-      run: (report) => _runUpload(local, destPath, report),
+      run: (report) => _runUpload(task, local, destPath, report),
     ));
-    final done = () async {
-      await _bindPersistedTransfer(task, () async {
-        final size = await local.length();
-        return db.transferAdd(
-          kind: TransferKind.upload,
-          label: label,
-          localPath: local.path,
-          destPath: destPath,
-          size: size,
-        );
-      }, sizeOf: () => local.length());
-      return queue.add(task);
-    }();
+    final done = _enqueue(task, local.length);
     return (task, done);
   }
 
@@ -528,13 +530,16 @@ class VaultService {
     final normalized = _normalizeTvencDestPath(destVirtualPath);
     final label = normalized.origName;
     final masterCopy = Uint8List.fromList(masterSecret);
-    final task = _attachTaskCallbacks(TransferTask(
+    late final TransferTask task;
+    task = _attachTaskCallbacks(TransferTask(
       id: 'upenc:${chatId}_${DateTime.now().microsecondsSinceEpoch}_${++_taskSeq}',
       kind: TransferKind.upload,
       label: label,
+      restartable: false,
       localPath: localVideo.path,
       destPath: normalized.vaultPath,
       run: (report) => _runEncryptedUpload(
+        task,
         localVideo,
         normalized.vaultPath,
         origExt: normalized.origExt,
@@ -545,23 +550,9 @@ class VaultService {
         report: report,
       ),
     ));
-    final done = () async {
-      try {
-        await _bindPersistedTransfer(task, () async {
-          final size = await localVideo.length();
-          return db.transferAdd(
-            kind: TransferKind.upload,
-            label: label,
-            localPath: localVideo.path,
-            destPath: normalized.vaultPath,
-            size: size,
-          );
-        }, sizeOf: () => localVideo.length());
-        return await queue.add(task);
-      } finally {
-        masterCopy.fillRange(0, masterCopy.length, 0);
-      }
-    }();
+    final done = _enqueue(task, localVideo.length).whenComplete(() {
+      masterCopy.fillRange(0, masterCopy.length, 0);
+    });
     return (task, done);
   }
 
@@ -618,13 +609,24 @@ class VaultService {
     }
   }
 
+  Future<void> _stopTransfer(Map<String, dynamic> request) async {
+    try {
+      await td.send(request);
+    } catch (_) {
+      // The transfer may already have completed or the client may be closed.
+    }
+  }
+
   Future<int> _sendAndAwaitDocument({
+    required TransferTask task,
     required File file,
     required String captionText,
     required int totalBytes,
     required ProgressReporter report,
     bool disableContentTypeDetection = true,
+    bool isPart = false,
   }) async {
+    task.throwIfCancelled();
     int? tempId;
     int? messageId;
     try {
@@ -643,12 +645,14 @@ class VaultService {
         throw StateError('sendMessage không trả message id');
       }
       channel.markUploadPending(tempId);
-      final uploadFileId = channel.tdFileIdFromMessage(
-        (sent['message'] as Map<String, dynamic>?) ?? sent,
-      );
+      final message = (sent['message'] as Map<String, dynamic>?) ?? sent;
+      final uploadFileId = channel.tdFileIdFromMessage(message);
       messageId = await _awaitUploadComplete(
         tempId,
         report,
+        task: task,
+        isPart: isPart,
+        pending: (message['sending_state'] as Map?)?['@type'] == 'messageSendingStatePending',
         totalBytes: totalBytes,
         uploadFileId: uploadFileId,
       );
@@ -659,6 +663,7 @@ class VaultService {
   }
 
   Future<void> _writeSliceToFile({
+    required TransferTask task,
     required RandomAccessFile src,
     required int offset,
     required int length,
@@ -670,6 +675,7 @@ class VaultService {
     const bufSize = 1024 * 1024;
     try {
       while (remaining > 0) {
+        task.throwIfCancelled();
         final toRead = remaining < bufSize ? remaining : bufSize;
         final chunk = await src.read(toRead);
         if (chunk.isEmpty) break;
@@ -683,6 +689,7 @@ class VaultService {
   }
 
   Future<void> _runEncryptedUpload(
+    TransferTask task,
     File localVideo,
     String destVaultPath, {
     required String origExt,
@@ -702,6 +709,7 @@ class VaultService {
     final encMeta = VaultEncryptionMeta(origExt: origExt);
     channel.markUploadPath(destVaultPath);
     try {
+      task.throwIfCancelled();
       final attemptMasterCopy = Uint8List.fromList(masterSecretCopy);
       try {
         await TvencCipher.encryptFile(
@@ -715,6 +723,7 @@ class VaultService {
           ),
           chunkPlaintextSize: chunkPlaintextSize,
           onProgress: (processed, total) {
+            task.throwIfCancelled();
             if (total > 0) {
               report(
                 (processed / total).clamp(0, 1) * 0.25,
@@ -729,11 +738,12 @@ class VaultService {
       }
 
       final encryptedSize = await stagingFile.length();
-      final encryptedSha = await _sha256Of(stagingFile);
+      final encryptedSha = await _sha256Of(stagingFile, task);
       int manifestMsgId;
+      final VaultEntry entry;
 
       if (encryptedSize <= maxSinglePartBytes) {
-        final entry = VaultEntry(
+        entry = VaultEntry(
           messageId: 0,
           path: destVaultPath,
           size: encryptedSize,
@@ -742,6 +752,7 @@ class VaultService {
           enc: encMeta,
         );
         manifestMsgId = await _sendAndAwaitDocument(
+          task: task,
           file: stagingFile,
           captionText: encodeCaption(entry),
           totalBytes: encryptedSize,
@@ -770,6 +781,7 @@ class VaultService {
             );
             tempFiles.add(shardFile);
             await _writeSliceToFile(
+              task: task,
               src: raf,
               offset: offset,
               length: partSize,
@@ -777,6 +789,8 @@ class VaultService {
             );
             final partOffset = offset;
             final shardMsgId = await _sendAndAwaitDocument(
+              task: task,
+              isPart: true,
               file: shardFile,
               captionText: encodePartCaption(0, partIndex),
               totalBytes: partSize,
@@ -813,7 +827,7 @@ class VaultService {
         );
         tempFiles.add(manifestPlaceholder);
         await manifestPlaceholder.writeAsBytes(const <int>[0]);
-        final entry = VaultEntry(
+        entry = VaultEntry(
           messageId: 0,
           path: destVaultPath,
           size: encryptedSize,
@@ -823,6 +837,7 @@ class VaultService {
           enc: encMeta,
         );
         manifestMsgId = await _sendAndAwaitDocument(
+          task: task,
           file: manifestPlaceholder,
           captionText: encodeCaption(entry),
           totalBytes: 1,
@@ -837,16 +852,8 @@ class VaultService {
         );
       }
 
-      final msg = await td.send({
-        '@type': 'getMessage',
-        'chat_id': chatId,
-        'message_id': manifestMsgId,
-      });
-      final indexed = channel.entryFromMessage(msg);
-      if (indexed != null) {
-        await db.upsert(indexed);
-        channel.changes.add(null);
-      }
+      await db.upsert(entry.copyWith(messageId: manifestMsgId));
+      channel.changes.add(null);
       report(1, bytesDone: encryptedSize, bytesTotal: encryptedSize);
     } finally {
       channel.clearUploadPath(destVaultPath);
@@ -860,11 +867,13 @@ class VaultService {
     }
   }
 
-  Future<void> _runUpload(File local, String destPath, ProgressReporter report) async {
+  Future<void> _runUpload(
+    TransferTask task, File local, String destPath, ProgressReporter report,
+  ) async {
     if (!await local.exists()) {
       throw FileSystemException('File không tồn tại — thử chọn lại', local.path);
     }
-    final sha = await _sha256Of(local);
+    final sha = await _sha256Of(local, task);
     final fileSize = await local.length();
     final entry = VaultEntry(
       messageId: 0,
@@ -874,46 +883,19 @@ class VaultService {
       mtime: DateTime.now().toUtc(),
     );
     channel.markUploadPath(destPath);
-    int? tempId;
-    int? messageId;
     try {
-      final sent = await td.send({
-        '@type': 'sendMessage',
-        'chat_id': chatId,
-        'input_message_content': inputMessageDocument(
-          filePath: local.path,
-          captionText: encodeCaption(entry),
-          legacyApi: legacyTdApi,
-          disableContentTypeDetection: shouldDisableContentTypeDetection(local.path),
-        ),
-      });
-      tempId = _tdId(sent['id'] ?? (sent['message'] as Map?)?['id']);
-      if (tempId < 0) {
-        throw StateError('sendMessage không trả message id');
-      }
-      channel.markUploadPending(tempId);
-      final uploadFileId = channel.tdFileIdFromMessage(
-        (sent['message'] as Map<String, dynamic>?) ?? sent,
-      );
-      messageId = await _awaitUploadComplete(
-        tempId,
-        report,
+      final messageId = await _sendAndAwaitDocument(
+        task: task,
+        file: local,
+        captionText: encodeCaption(entry),
         totalBytes: fileSize,
-        uploadFileId: uploadFileId,
+        report: report,
+        disableContentTypeDetection: shouldDisableContentTypeDetection(local.path),
       );
-      final msg = await td.send({
-        '@type': 'getMessage',
-        'chat_id': chatId,
-        'message_id': messageId,
-      });
-      final indexed = channel.entryFromMessage(msg);
-      if (indexed != null) {
-        await db.upsert(indexed);
-        channel.changes.add(null);
-      }
+      await db.upsert(entry.copyWith(messageId: messageId));
+      channel.changes.add(null);
     } finally {
       channel.clearUploadPath(destPath);
-      channel.clearUploadPending(tempId, messageId);
     }
   }
 
@@ -921,23 +903,14 @@ class VaultService {
     int tempMessageId,
     ProgressReporter report, {
     required int totalBytes,
+    required TransferTask task,
+    required bool pending,
+    required bool isPart,
     int? uploadFileId,
   }) async {
     final completer = Completer<int>();
     var realMessageId = 0;
-    var uploadComplete = false;
-
-    StreamSubscription<Map<String, dynamic>>? sub;
-
-    void tryFinish() {
-      if (realMessageId > 0 && uploadComplete && !completer.isCompleted) {
-        sub?.cancel();
-        report(1, bytesDone: totalBytes, bytesTotal: totalBytes);
-        completer.complete(realMessageId);
-      }
-    }
-
-    sub = td.updates.listen((u) {
+    final sub = td.updates.listen((u) {
       switch (u['@type']) {
         case 'updateFile':
           final file = u['file'] as Map<String, dynamic>;
@@ -948,19 +921,18 @@ class VaultService {
           if (size > 0) {
             report((up / size).clamp(0, 1), bytesDone: up.round(), bytesTotal: size.round());
           }
-          if (remote['is_uploading_completed'] == true) {
-            uploadComplete = true;
-            tryFinish();
-          }
         case 'updateMessageSendSucceeded':
-          if (_tdId(u['old_message_id']) == tempMessageId) {
-            final msg = u['message'] as Map<String, dynamic>? ?? const {};
-            realMessageId = _tdId(msg['id']);
-            tryFinish();
-          }
+          if (_tdId(u['old_message_id']) != tempMessageId || completer.isCompleted) break;
+          final msg = u['message'] as Map<String, dynamic>? ?? const {};
+          if (msg['chat_id'] != null && _tdId(msg['chat_id']) != chatId) break;
+          realMessageId = _tdId(msg['id']);
+          if (realMessageId <= 0 || task.status == TransferStatus.cancelled) break;
+          // Delivery is authoritative even if the last updateFile is delayed.
+          if (!isPart) task.markCommitted();
+          report(1, bytesDone: totalBytes, bytesTotal: totalBytes);
+          completer.complete(realMessageId);
         case 'updateMessageSendFailed':
           if (_tdId(u['old_message_id']) == tempMessageId) {
-            sub?.cancel();
             if (!completer.isCompleted) {
               final err = u['error'] as Map<String, dynamic>?;
               completer.completeError(Exception(
@@ -971,45 +943,49 @@ class VaultService {
       }
     });
     try {
-      return await completer.future.timeout(
+      return await task.waitFor(completer.future).timeout(
         const Duration(minutes: 30),
         onTimeout: () => throw TimeoutException('Upload timeout — kiểm tra kết nối mạng'),
       );
     } finally {
       await sub.cancel();
+      // sendMessage owns this upload. Only withdraw its temporary pending ID.
+      if (task.status == TransferStatus.cancelled && pending &&
+          realMessageId == 0 && tempMessageId > 0) {
+        await _stopTransfer({
+          '@type': 'deleteMessages',
+          'chat_id': chatId,
+          'message_ids': [tempMessageId],
+          'revoke': true,
+        });
+      }
     }
   }
 
   (TransferTask, Future<void>) enqueueDownload(VaultEntry entry) {
-    final task = _attachTaskCallbacks(TransferTask(
+    late final TransferTask task;
+    task = _attachTaskCallbacks(TransferTask(
       id: 'down:${chatId}_${entry.messageId}_${++_taskSeq}',
       kind: TransferKind.download,
       label: entry.name,
       messageId: entry.messageId,
       totalBytes: entry.size,
-      run: (report) => _runDownload(entry, report),
+      run: (report) => _runDownload(task, entry, report),
     ));
-    final done = () async {
-      await _bindPersistedTransfer(task, () async {
-        return db.transferAdd(
-          kind: TransferKind.download,
-          label: entry.name,
-          messageId: entry.messageId,
-          size: entry.size,
-        );
-      }, sizeOf: () async => entry.size);
-      return queue.add(task);
-    }();
+    final done = _enqueue(task, () => entry.size);
     return (task, done);
   }
 
   Future<({String path, int totalBytes})> _downloadMessageFile(
     int messageId, {
+    required TransferTask task,
     required int fallbackSize,
     bool recordTdFileId = false,
     void Function(int bytesDone, int bytesTotal)? onProgress,
   }) async {
+    task.throwIfCancelled();
     final msg = await td.send({'@type': 'getMessage', 'chat_id': chatId, 'message_id': messageId});
+    task.throwIfCancelled();
     final fileId = channel.tdFileIdFromMessage(msg);
     if (fileId == null) throw Exception('message has no document');
     if (recordTdFileId) await db.setTdFileId(messageId, fileId);
@@ -1025,6 +1001,7 @@ class VaultService {
       }
     }
 
+    task.throwIfCancelled();
     final completer = Completer<String>();
     final sub = td.updates.listen((u) {
       if (u['@type'] != 'updateFile') return;
@@ -1043,23 +1020,35 @@ class VaultService {
         }
       }
     });
+    td.acquireDownload(fileId);
     try {
-      await td.send({'@type': 'downloadFile', 'file_id': fileId, 'priority': 1, 'synchronous': false});
-      final path = await completer.future.timeout(
+      await task.waitFor(td.send({
+        '@type': 'downloadFile', 'file_id': fileId, 'priority': 1, 'synchronous': false,
+      }));
+      final path = await task.waitFor(completer.future).timeout(
         const Duration(minutes: 30),
         onTimeout: () => throw TimeoutException('Download timeout'),
       );
       return (path: path, totalBytes: totalBytes);
     } finally {
       await sub.cancel();
+      if (td.releaseDownload(fileId) &&
+          task.status == TransferStatus.cancelled && !completer.isCompleted) {
+        await _stopTransfer({
+          '@type': 'cancelDownloadFile', 'file_id': fileId, 'only_if_pending': false,
+        });
+      }
     }
   }
 
-  Future<void> _runDownload(VaultEntry entry, ProgressReporter report) async {
+  Future<void> _runDownload(
+    TransferTask task, VaultEntry entry, ProgressReporter report,
+  ) async {
     final parts = entry.parts;
     if (parts == null || parts.isEmpty) {
       final result = await _downloadMessageFile(
         entry.messageId,
+        task: task,
         fallbackSize: entry.size,
         recordTdFileId: true,
         onProgress: (got, size) {
@@ -1068,7 +1057,8 @@ class VaultService {
           }
         },
       );
-      await _verifyLocalSha256(File(result.path), entry.sha256);
+      await _verifyLocalSha256(File(result.path), entry.sha256, task);
+      task.markCommitted();
       await db.setLocalPath(entry.messageId, result.path);
       report(1, bytesDone: result.totalBytes, bytesTotal: result.totalBytes);
       return;
@@ -1085,6 +1075,7 @@ class VaultService {
       final part = sortedParts[i];
       final res = await _downloadMessageFile(
         part.messageId,
+        task: task,
         fallbackSize: part.size,
         recordTdFileId: i == 0,
         onProgress: (got, partSize) {
@@ -1102,40 +1093,59 @@ class VaultService {
     final assembled = File(
       p.join(p.dirname(partPaths.first), 'televault_assembled_${chatId}_${entry.messageId}_$safeName'),
     );
+    // A concurrent download may already own the published cache path.
+    final partial = File('${assembled.path}.${_randomHex16()}.part');
     try {
-      final sink = assembled.openWrite();
+      final sink = partial.openWrite();
       try {
         for (final partPath in partPaths) {
-          await sink.addStream(File(partPath).openRead());
+          await sink.addStream(_readFile(File(partPath), task));
         }
         await sink.flush();
       } finally {
         await sink.close();
       }
-      await _verifyLocalSha256(assembled, entry.sha256);
-    } catch (_) {
-      if (await assembled.exists()) {
-        await assembled.delete();
-      }
-      rethrow;
+      await _verifyLocalSha256(partial, entry.sha256, task);
+      task.markCommitted();
+      await partial.rename(assembled.path);
+    } finally {
+      if (await partial.exists()) await partial.delete();
     }
 
     await db.setLocalPath(entry.messageId, assembled.path);
     report(1, bytesDone: totalBytes, bytesTotal: totalBytes);
   }
 
-  Future<void> _bindPersistedTransfer(
-    TransferTask task,
-    Future<int> Function() persist,
-    {required FutureOr<int> Function() sizeOf}
-  ) async {
-    task.totalBytes = await sizeOf();
-    task.persistId = await persist();
+  Future<void> _enqueue(TransferTask task, FutureOr<int> Function() sizeOf) {
+    return queue.add(task, prepare: () async {
+      final size = await sizeOf();
+      task.throwIfCancelled();
+      task.totalBytes = size;
+      // The in-memory key is wiped on completion and cannot survive a restart.
+      if (!task.restartable) return;
+      final id = await db.transferAdd(
+        kind: task.kind,
+        label: task.label,
+        localPath: task.localPath,
+        destPath: task.destPath,
+        messageId: task.messageId,
+        size: size,
+      );
+      if (task.status == TransferStatus.cancelled) {
+        await db.transferRemove(id);
+      } else {
+        task.persistId = id;
+      }
+    });
   }
 
   Future<void> restorePendingTransfers({required bool autoStart}) async {
     final pending = await db.transfersPending();
     for (final p in pending) {
+      if (p.status == 'cancelled') {
+        await db.transferRemove(p.id);
+        continue;
+      }
       if (p.status == 'running') await db.transferUpdate(p.id, status: 'queued');
 
       if (p.kind == TransferKind.upload) {
@@ -1143,6 +1153,13 @@ class VaultService {
         final destPath = p.destPath;
         if (localPath == null || destPath == null) {
           await db.transferRemove(p.id);
+          continue;
+        }
+        // Legacy rows may describe a plaintext source awaiting encryption.
+        if (destPath.toLowerCase().endsWith('.tvenc') &&
+            !localPath.toLowerCase().endsWith('.tvenc')) {
+          await db.transferRemove(p.id);
+          await cleanupStagedFile(localPath);
           continue;
         }
         final local = File(localPath);
@@ -1216,14 +1233,15 @@ class VaultService {
     if (p.kind == TransferKind.upload && p.localPath != null && p.destPath != null) {
       final local = File(p.localPath!);
       final dest = p.destPath!;
-      task.run = (report) => _runUpload(local, dest, report);
+      task.run = (report) => _runUpload(task, local, dest, report);
     } else if (entry != null) {
-      task.run = (report) => _runDownload(entry, report);
+      task.run = (report) => _runDownload(task, entry, report);
     }
     return task;
   }
 
   void retryTransfer(TransferTask task) {
+    if (!task.canRetry) return;
     queue.removeTask(task.id);
     if (task.persistId != null) unawaited(db.transferRemove(task.persistId!));
 

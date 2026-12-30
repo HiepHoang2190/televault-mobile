@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -19,6 +20,7 @@ import 'package:televault/services/telegram/auth_service.dart';
 import 'package:televault/services/telegram/channel_service.dart';
 import 'package:televault/services/telegram/td_client.dart';
 import 'package:televault/services/telegram/telegram_api_credentials_store.dart';
+import 'package:televault/services/transfer_service.dart';
 import 'package:televault/services/vault_service.dart';
 import 'package:televault/theme/crawler_theme.dart';
 import 'package:televault/utils/trash.dart';
@@ -160,6 +162,104 @@ Future<({
 }
 
 void main() {
+  testWidgets('My Vault transfer strip stays under search and opens Transfers',
+      (tester) async {
+    tester.view.physicalSize = const Size(320, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final h = await tester.runAsync(() => _createHarness());
+    if (h == null) fail('harness failed');
+    addTearDown(() async {
+      h.session.dispose();
+      await h.td.close();
+      await h.db.close();
+      await deleteTestDb(h.dbPath);
+      if (h.tempDir.existsSync()) h.tempDir.deleteSync(recursive: true);
+    });
+    h.settings.visibleTabIds = ['vault', 'downloads', 'transfers'];
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider.value(value: h.settings),
+          ChangeNotifierProvider<SessionProvider>.value(value: h.session),
+        ],
+        child: MaterialApp(
+          theme: CrawlerTheme.light(),
+          builder: (context, child) => MediaQuery.withClampedTextScaling(
+            minScaleFactor: 1.2,
+            maxScaleFactor: 1.2,
+            child: child!,
+          ),
+          home: const HomeShell(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final strip = find.byKey(const ValueKey('vault-transfer-progress'));
+    expect(strip, findsNothing);
+    final done = Completer<void>();
+    final jobs = [
+      for (final kind in [TransferKind.upload, TransferKind.download])
+        h.session.queue.add(TransferTask(
+          id: kind.name,
+          label: 'private.mp4',
+          kind: kind,
+          totalBytes: 100,
+          run: (report) {
+            report(kind == TransferKind.upload ? 0.25 : 0.75);
+            return done.future;
+          },
+        )),
+    ];
+    await tester.pumpAndSettle();
+    expect(strip, findsOneWidget);
+    final downloads = find.byKey(const ValueKey('nav-dest-downloads'));
+    expect(downloads, findsOneWidget);
+    expect(find.descendant(of: downloads, matching: find.byType(Badge)), findsNothing);
+    expect(find.descendant(
+      of: find.byKey(const ValueKey('nav-dest-transfers')),
+      matching: find.byType(Badge),
+    ), findsWidgets);
+    expect(tester.getTopLeft(strip).dy,
+        greaterThanOrEqualTo(tester.getBottomLeft(find.byType(AppSearchCapsule)).dy));
+    expect(tester.getSize(strip).height, lessThanOrEqualTo(48));
+    expect(find.text('25%'), findsOneWidget);
+    expect(find.text('75%'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    final ctx = tester.element(find.byType(DriveTopBar));
+    final ui = ctx.read<DriveUiProvider>();
+    final vault = ctx.read<VaultProvider>();
+    await vault.goTo(kTrashFolder);
+    await tester.pumpAndSettle();
+    expect(strip, findsNothing);
+    await vault.goTo('/');
+    await tester.pumpAndSettle();
+    h.session.queue.tasks.first.lastStats = const TransferProgressInfo(
+      fraction: .25, bytesDone: 25, bytesTotal: 100, bytesPerSecond: 1024,
+    );
+    await tester.tap(strip);
+    await tester.pumpAndSettle();
+    expect(ui.section, DriveSection.transfers);
+    expect(strip, findsNothing);
+    expect(find.textContaining('↑ '), findsNothing);
+    expect(find.textContaining('↓ '), findsNothing);
+    expect(find.text(h.settings.t('transfers_cancel_all')), findsOneWidget);
+    await tester.tap(find.byTooltip(h.settings.t('action_cancel')));
+    await tester.pumpAndSettle();
+    expect(h.session.queue.tasks.first.status, TransferStatus.cancelled);
+    expect(h.session.queue.tasks.last.status, TransferStatus.running);
+    await tester.tap(find.textContaining(h.settings.t('upload_tab_download')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(h.settings.t('transfers_cancel_all')));
+    await tester.pumpAndSettle();
+    expect(h.session.queue.tasks.last.status, TransferStatus.cancelled);
+    done.complete();
+    await Future.wait(jobs);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
   group('IndexDb scoped search & prefix normalization', () {
     late IndexDb db;
     late String dbPath;
@@ -227,6 +327,8 @@ void main() {
         'guide_notes.txt',
       });
 
+      expect(await db.search(query: 'Naruto', namesOnly: true), isEmpty);
+      expect(await db.search(query: 'Naruto'), hasLength(1));
       final rootOnly = await db.search(
         query: 'guide',
         folderPrefix: '/',
@@ -334,13 +436,18 @@ void main() {
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pumpAndSettle();
 
-    // Row 1 sits above Row 2 SearchCapsule
+    // Vault picker above search, browsing scope beside the sort control.
     final menuBtn = find.byKey(const ValueKey<String>('compact-menu-btn'));
     final scopeDropdown = find.byKey(const ValueKey<String>('browse-scope-dropdown'));
     final searchCapsule = find.byType(AppSearchCapsule);
     final foldersOnlyPill =
         find.byKey(const ValueKey<String>('vault_search_folders_only_pill'));
 
+    final vaultPicker = find.byKey(const ValueKey('header-vault-picker'));
+    expect(vaultPicker, findsOneWidget);
+    expect(tester.getCenter(vaultPicker).dy, tester.getCenter(menuBtn).dy);
+    expect(tester.getCenter(vaultPicker).dx, greaterThan(tester.getCenter(menuBtn).dx));
+    expect(find.text('Thư mục'), findsOneWidget);
     expect(menuBtn, findsOneWidget);
     expect(scopeDropdown, findsOneWidget);
     expect(find.byKey(const ValueKey<String>('header-transfers-btn')), findsNothing);
@@ -353,28 +460,42 @@ void main() {
     );
     expect(
       tester.getCenter(scopeDropdown).dy,
-      lessThan(tester.getTopLeft(searchCapsule).dy),
+      greaterThan(tester.getBottomLeft(searchCapsule).dy),
     );
+    final sort = find.byKey(const ValueKey('vault-sort-button'));
+    expect(tester.getCenter(scopeDropdown).dy, closeTo(tester.getCenter(sort).dy, 1));
+    expect(tester.getCenter(scopeDropdown).dx, lessThan(tester.getCenter(sort).dx));
+    await tester.tap(vaultPicker);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('header-vault--100')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('header-vault--100')));
+    await tester.pumpAndSettle();
     expect(find.byType(DriveBreadcrumb), findsNothing);
 
-    // Default foldersOnly == true shows folder placeholder and matches folders only
+    // Vault search uses a stable hint and defaults to folders.
     final initialField = tester.widget<TextField>(find.byType(TextField));
     expect(
       initialField.decoration?.hintText,
-      h.settings.labels['search_folder_hint'],
+      h.settings.labels['search_hint'],
     );
     await tester.enterText(find.byType(TextField), 'Manga');
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pumpAndSettle();
-    expect(find.text('Manga'), findsWidgets);
+    expect(find.text('Manga', findRichText: true), findsWidgets);
 
     await tester.enterText(find.byType(TextField), 'guide');
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pumpAndSettle();
     expect(find.text('guide.pdf'), findsNothing);
 
-    // Toggle foldersOnly off -> hint reverts to search_hint and searches files across vault
+    // Choose file names from the filter sheet to search across the vault.
+    expect(find.text('Tìm trong tệp'), findsOneWidget);
     await tester.tap(foldersOnlyPill);
+    await tester.pumpAndSettle();
+    expect(find.text('Tìm theo'), findsOneWidget);
+    expect(find.text('Tên thư mục'), findsOneWidget);
+    await tester.tap(find.text('Tên tệp'));
+    await tester.pump();
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pumpAndSettle();
     final filesField = tester.widget<TextField>(find.byType(TextField));
@@ -382,12 +503,31 @@ void main() {
       filesField.decoration?.hintText,
       h.settings.labels['search_hint'],
     );
-    expect(find.text('guide.pdf'), findsOneWidget);
-    expect(find.text('guide_notes.txt'), findsOneWidget);
-    expect(find.text('guide_other_series.cbz'), findsOneWidget);
+    expect(find.text('guide.pdf', findRichText: true), findsOneWidget);
+    expect(find.text('guide_notes.txt', findRichText: true), findsOneWidget);
+    expect(find.text('guide_other_series.cbz', findRichText: true), findsOneWidget);
+
+    // A file at the vault root also has a route back to its search results.
+    await tester.tap(find.text('guide.pdf', findRichText: true));
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Mở thư mục chứa tệp'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(find.byType(TextField)).controller!.text, 'guide');
+    await tester.tap(find.descendant(
+      of: find.byType(DriveBreadcrumb),
+      matching: find.byIcon(Icons.arrow_back_rounded),
+    ));
+    await tester.pump();
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    await tester.pumpAndSettle();
+    expect(find.text('guide.pdf', findRichText: true), findsOneWidget);
 
     // Clear search and navigate into /Manga/ subfolder
     await tester.tap(find.byIcon(Icons.close_rounded));
+    await tester.pumpAndSettle();
+    expect(find.text('Tìm kiếm gần đây'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('vault-search-back')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Manga'));
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 30)));
@@ -414,6 +554,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(DriveBreadcrumb), findsOneWidget);
     expect(foldersOnlyPill, findsNothing);
+    expect(scopeDropdown, findsNothing);
+    expect(vaultPicker, findsNothing);
+    expect(find.byKey(const ValueKey('header-vault-actions')), findsNothing);
     await tester.enterText(find.byType(TextField), 'guide');
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pumpAndSettle();
@@ -437,6 +580,163 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(AppSearchCapsule), findsNothing);
     expect(find.byType(AppSectionHeader), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('My Vault keeps the draft, results position and folder context',
+      (tester) async {
+    tester.view.physicalSize = const Size(390, 730);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final h = await tester.runAsync(_createHarness);
+    if (h == null) fail('harness failed');
+    addTearDown(() async {
+      h.session.dispose();
+      await h.td.close();
+      await h.db.close();
+      await deleteTestDb(h.dbPath);
+      if (h.tempDir.existsSync()) h.tempDir.deleteSync(recursive: true);
+    });
+
+    await tester.runAsync(() async {
+      await h.db.setSearchHistory(['naruto', 'conan']);
+      for (var i = 10; i < 40; i++) {
+        await h.db.upsert(VaultEntry(
+          messageId: i,
+          path: '/Manga/Naruto/Naruto $i/Issue.cbz',
+          size: 100,
+          sha256: 'h$i',
+          mtime: DateTime.utc(2026),
+        ));
+      }
+    });
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider.value(value: h.settings),
+          ChangeNotifierProvider<SessionProvider>.value(value: h.session),
+        ],
+        child: MaterialApp(
+          theme: CrawlerTheme.light(),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(
+              textScaler: const TextScaler.linear(1.0),
+            ),
+            child: child!,
+          ),
+          home: const HomeShell(),
+        ),
+      ),
+    );
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    await tester.pumpAndSettle();
+
+    Future<void> settleDb() async {
+      await tester.pump();
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+      await tester.pumpAndSettle();
+    }
+
+    final field = find.byType(TextField);
+    final back = find.byKey(const ValueKey('vault-search-back'));
+    final clear = find.byTooltip(h.settings.t('search_clear_tooltip'));
+    final breadcrumb = find.byType(DriveBreadcrumb);
+    String draft() => tester.widget<TextField>(field).controller!.text;
+    expect(find.text('Tìm kiếm gần đây'), findsNothing);
+    await tester.tap(field);
+    await settleDb();
+    expect(find.text('Tìm kiếm gần đây'), findsOneWidget);
+    expect(find.byType(InputChip), findsNothing);
+    await tester.tap(find.byTooltip('Xóa conan'));
+    await settleDb();
+    expect(find.text('conan'), findsNothing);
+    await tester.tap(find.text('naruto'));
+    await settleDb();
+    expect(find.text('31 kết quả'), findsOneWidget);
+    expect(find.byKey(const ValueKey('header-vault-actions')), findsOneWidget);
+    expect(find.text('Manga › Naruto'), findsWidgets);
+    expect(find.text('Liên quan'), findsOneWidget);
+    await tester.tap(find.text('Liên quan'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Tên A–Z'));
+    await tester.pumpAndSettle();
+    final result = find.text('Naruto 21', findRichText: true);
+    await tester.drag(find.byType(ListView).first, const Offset(0, -640));
+    await tester.pumpAndSettle();
+    final y = tester.getTopLeft(result).dy;
+    await tester.tap(result);
+    await settleDb();
+    expect(draft(), 'naruto');
+    expect(find.textContaining('Quay lại tìm kiếm'), findsNothing);
+    expect(find.text('Tìm kiếm gần đây'), findsNothing);
+    expect(breadcrumb, findsOneWidget);
+    expect(find.text('Issue.cbz'), findsOneWidget);
+    expect(tester.testTextInput.isVisible, isFalse);
+    await tester.tap(find.descendant(of: breadcrumb, matching: find.byIcon(Icons.arrow_back_rounded)));
+    await settleDb();
+    expect(tester.getTopLeft(result).dy, closeTo(y, 1));
+    expect(find.text('Tên A–Z'), findsOneWidget);
+    await tester.tap(result);
+    await settleDb();
+    await tester.binding.handlePopRoute();
+    await settleDb();
+    expect(tester.getTopLeft(result).dy, closeTo(y, 1));
+    await tester.tap(result);
+    await settleDb();
+    await tester.tap(field);
+    await settleDb();
+    expect(tester.getTopLeft(result).dy, closeTo(y, 1));
+    await tester.tap(back);
+    await settleDb();
+    expect(breadcrumb, findsNothing);
+    expect(draft(), 'naruto');
+    await tester.tap(find.byKey(const ValueKey('vault-search-open')));
+    await settleDb();
+    await tester.tap(result);
+    await settleDb();
+    await tester.tap(clear);
+    await settleDb();
+    expect(draft(), isEmpty);
+    expect(find.text('Issue.cbz'), findsOneWidget);
+    expect(find.text('Tìm kiếm gần đây'), findsNothing);
+    await tester.tap(field);
+    await settleDb();
+    await tester.tap(find.text('Xóa tất cả'));
+    await settleDb();
+    expect(await tester.runAsync(h.db.getSearchHistory), isEmpty);
+    await tester.binding.handlePopRoute();
+    await settleDb();
+    expect(find.text('Issue.cbz'), findsOneWidget);
+
+    // Explicit ancestor navigation leaves the result folder but retains the draft.
+    await tester.enterText(field, 'naruto 21');
+    await settleDb();
+    await tester.tap(result);
+    await settleDb();
+    await tester.tap(find.descendant(of: breadcrumb, matching: find.text('Naruto')));
+    await settleDb();
+    expect(draft(), 'naruto 21');
+    expect(find.byKey(const ValueKey('browse-scope-dropdown')), findsOneWidget);
+    expect(find.byType(FloatingActionButton), findsOneWidget);
+
+    // A rescan refreshes matches even if the query and folder type stay the same.
+    await tester.tap(field);
+    await settleDb();
+    expect(find.text('1 kết quả'), findsOneWidget);
+    final vp = tester.element(field).read<VaultProvider>();
+    await tester.runAsync(() async {
+      await h.db.upsert(VaultEntry(
+        messageId: 42,
+        path: '/More/Naruto 21/Vol.cbz',
+        size: 100,
+        sha256: 'h42',
+        mtime: DateTime.utc(2026),
+      ));
+      await vp.refresh();
+    });
+    await settleDb();
+    expect(find.text('2 kết quả'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -481,6 +781,8 @@ void main() {
       find.byKey(const ValueKey<String>('vault_search_folders_only_pill')),
     );
     await tester.pumpAndSettle();
+    await tester.tap(find.text('Tên tệp'));
+    await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), 'guide');
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pumpAndSettle();
@@ -489,6 +791,19 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byType(VaultFileGridTile), findsWidgets);
+    await tester.longPress(find.byType(VaultFileGridTile).first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('vault_search_folders_only_pill')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Tên thư mục'));
+    await tester.pump();
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    await tester.pumpAndSettle();
+    expect(find.text('Tìm trong tệp'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('vault-search-back')), findsNothing);
+    expect(find.byType(VaultFolderGridTile), findsWidgets);
     expect(tester.takeException(), isNull);
   });
 
@@ -586,6 +901,10 @@ void main() {
     tester.view.physicalSize = const Size(1000, 800);
     await tester.pumpAndSettle();
     expect(find.byType(DriveSidebar), findsOneWidget);
+    expect(find.descendant(
+      of: find.byType(VaultListHeader),
+      matching: find.byKey(const ValueKey('browse-scope-dropdown')),
+    ), findsOneWidget);
     expect(find.byIcon(Icons.menu_rounded), findsNothing);
 
     // Open Transfers on compact phone via Menu -> hides AppSearchCapsule & shows single clear button in Row 1

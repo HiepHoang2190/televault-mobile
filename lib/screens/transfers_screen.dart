@@ -6,7 +6,6 @@ import 'package:provider/provider.dart';
 import '../providers/app_settings_provider.dart';
 import '../providers/session_provider.dart';
 import '../services/transfer_service.dart';
-import '../utils/transfer_format.dart';
 import '../widgets/app_ui_components.dart';
 import '../widgets/transfer_task_tile.dart';
 
@@ -130,11 +129,12 @@ class _TransfersScreenState extends State<TransfersScreen> {
             queue.tasks.where((t) => t.kind == TransferKind.upload).toList();
         final downloads =
             queue.tasks.where((t) => t.kind == TransferKind.download).toList();
-        final upSpeed = queue.uploadBytesPerSecond;
-        final dlSpeed = queue.downloadBytesPerSecond;
         final floodRem = queue.floodWaitRemaining;
         _syncFloodTicker(floodRem);
-        final showTelemetry = upSpeed > 0 || dlSpeed > 0 || floodRem != null;
+        final initialTab = downloads.any((t) => t.canCancel) &&
+                !uploads.any((t) => t.canCancel)
+            ? 1
+            : 0;
 
         final tabBar = TabBar(
           tabs: [
@@ -151,33 +151,12 @@ class _TransfersScreenState extends State<TransfersScreen> {
         final body = Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (showTelemetry)
-              Material(
-                color: cs.surfaceContainerLow,
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
-                  child: Wrap(
-                    spacing: 8,
-                    runSpacing: 6,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      if (upSpeed > 0)
-                        AppStatusBadge(
-                          label: '↑ ${formatTransferSpeed(upSpeed)}',
-                        ),
-                      if (dlSpeed > 0)
-                        AppStatusBadge(
-                          label: '↓ ${formatTransferSpeed(dlSpeed)}',
-                        ),
-                      if (floodRem != null)
-                        AppStatusBadge(
-                          label: settings.t(
-                            'transfers_flood_wait',
-                            {'seconds': '${floodRem.inSeconds}'},
-                          ),
-                        ),
-                    ],
-                  ),
+            if (floodRem != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+                child: Text(
+                  settings.t('transfers_flood_wait', {'seconds': '${floodRem.inSeconds}'}),
+                  style: Theme.of(context).textTheme.bodySmall,
                 ),
               ),
             Material(
@@ -245,6 +224,7 @@ class _TransfersScreenState extends State<TransfersScreen> {
         if (widget.showAppBar) {
           return DefaultTabController(
             length: 2,
+            initialIndex: initialTab,
             child: Scaffold(
               appBar: AppBar(
                 title: Text(settings.t('transfers_title')),
@@ -265,6 +245,7 @@ class _TransfersScreenState extends State<TransfersScreen> {
 
         return DefaultTabController(
           length: 2,
+          initialIndex: initialTab,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -313,16 +294,8 @@ class _TaskList extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = settings.labels;
-    final hasQueuedOrPaused = allKindTasks.any(
-      (t) => t.status == TransferStatus.queued || t.status == TransferStatus.paused,
-    );
-    final hasActive = allKindTasks.any(
-      (t) =>
-          t.status == TransferStatus.queued ||
-          t.status == TransferStatus.running ||
-          t.status == TransferStatus.paused,
-    );
-    final hasFailed = allKindTasks.any((t) => t.status == TransferStatus.failed);
+    final hasActive = allKindTasks.any((t) => t.canCancel);
+    final hasFailed = allKindTasks.any((t) => t.canRetry);
     final paused = queue.isKindPaused(kind);
     final showActions = hasActive || hasFailed;
 
@@ -368,14 +341,14 @@ class _TaskList extends StatelessWidget {
                   onPressed: () =>
                       paused ? queue.resumeKind(kind) : queue.pauseKind(kind),
                 ),
-              if (hasQueuedOrPaused)
+              if (hasActive)
                 OutlinedButton.icon(
                   style: OutlinedButton.styleFrom(
                     visualDensity: VisualDensity.compact,
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   ),
                   icon: const Icon(Icons.close_rounded, size: 16),
-                  label: Text(s['transfers_cancel_all'] ?? 'Cancel queued'),
+                  label: Text(settings.t('transfers_cancel_all')),
                   onPressed: () => queue.cancelKind(kind),
                 ),
               if (hasFailed)

@@ -84,6 +84,75 @@ void main() {
     }
   });
 
+  test('failed encrypted preparation cannot retry as an ordinary upload', () async {
+    final source = File(p.join(tempDir.path, 'missing.mp4'));
+    final (task, done) = vault.enqueueEncryptedUpload(
+      source, '/missing.mp4', masterSecret: _testMasterSecret(),
+    );
+    await done;
+    expect(task.status, TransferStatus.failed);
+    await source.writeAsBytes([1, 2]);
+    vault.retryTransfer(task);
+    vault.queue.retryFailedKind(TransferKind.upload);
+    expect(vault.queue.tasks.single, same(task));
+    expect(task.status, TransferStatus.failed);
+  });
+
+  test('long flood wait never resumes encryption with a wiped key', () async {
+    addTearDown(vault.queue.dispose);
+    final source = File(p.join(tempDir.path, 'wait.mp4'));
+    await source.writeAsBytes(_patternBytes(4096));
+    td.onSend = (_) => throw Exception('FLOOD_WAIT_120');
+    final (task, done) = vault.enqueueEncryptedUpload(
+      source, '/wait.mp4', masterSecret: _testMasterSecret(),
+    );
+    await done;
+    expect(task.status, TransferStatus.failed);
+    vault.queue.resumeKind(TransferKind.upload);
+    expect(task.status, TransferStatus.failed);
+    expect(await db.transfersPending(), isEmpty);
+  });
+
+  test('restore never re-enqueues plaintext from a pending encrypted upload', () async {
+    final source = File(p.join(tempDir.path, 'restore.mp4'));
+    await source.writeAsBytes([1, 2, 3]);
+    await db.transferAdd(kind: TransferKind.upload, label: 'restore.mp4',
+        localPath: source.path, destPath: '/restore.mp4.tvenc');
+    await vault.restorePendingTransfers(autoStart: false);
+    expect(vault.queue.tasks.where((t) => t.canCancel), isEmpty);
+    expect(await db.transfersPending(), isEmpty);
+    expect(source.existsSync(), isTrue);
+  });
+
+  test('cancelling a pending encrypted part prevents the remaining sends', () async {
+    final source = File(p.join(tempDir.path, 'test.mp4'));
+    await source.writeAsBytes(_patternBytes(4096));
+    final started = Completer<void>();
+    var sends = 0;
+    var withdrawals = 0;
+    td.onSend = (req) {
+      if (req['@type'] == 'sendMessage') {
+        sends++;
+        if (!started.isCompleted) started.complete();
+        return {'id': 17, 'sending_state': {'@type': 'messageSendingStatePending'}};
+      }
+      if (req['@type'] == 'deleteMessages') withdrawals++;
+      return {'@type': 'ok'};
+    };
+    final (task, done) = vault.enqueueEncryptedUpload(
+      source, '/test.mp4', masterSecret: _testMasterSecret(), maxSinglePartBytes: 2048,
+    );
+    await started.future.timeout(const Duration(seconds: 3));
+    vault.queue.cancel(task.id);
+    await done.timeout(const Duration(seconds: 1));
+    await Future<void>.delayed(Duration.zero);
+    expect(task.status, TransferStatus.cancelled);
+    expect(sends, 1);
+    expect(withdrawals, 1);
+    expect(await db.getAll(), isEmpty);
+    expect(await source.exists(), isTrue);
+  });
+
   test(
     'single-part encrypted upload uses neutral staging filename, sets v1 enc caption, and cleans up',
     () async {

@@ -100,9 +100,7 @@ class OfflineDownloadService extends ChangeNotifier {
     if (localPath == null || !File(localPath).existsSync()) {
       final (task, done) = vault.enqueueDownload(entry);
       await done;
-      if (task.status == TransferStatus.cancelled) {
-        throw StateError('Download cancelled for ${entry.name}');
-      }
+      task.throwIfCancelled();
       localPath = await vault.readLocalPath(entry.messageId);
     }
     if (localPath == null || !File(localPath).existsSync()) {

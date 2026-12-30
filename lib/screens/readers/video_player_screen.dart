@@ -61,7 +61,6 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
 
   int _savedPositionMs = 0;
   bool _didResumeSeek = false;
-  bool _didCaptureLiveThumb = false;
   bool _isLandscapeLocked = false;
   String? _error;
 
@@ -221,7 +220,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
         _controller = controller;
       });
       _syncPlaybackState(player);
-      unawaited(_captureLiveThumbnailWhenReady(player, controller));
+      _ensurePlaybackThumbnail(player, controller);
     } catch (e) {
       if (localPlayer != null && _player == null) {
         unawaited(localPlayer.dispose());
@@ -241,60 +240,61 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     }
   }
 
-  Future<void> _captureLiveThumbnailWhenReady(
+  void _ensurePlaybackThumbnail(Player player, VideoController controller) {
+    final service = widget.thumbnailService ?? _resolveThumbService();
+    if (service == null) return;
+    unawaited(
+      service.ensurePlaybackThumbnail(
+        chatId: widget.chatId,
+        messageId: widget.entry.messageId,
+        offlinePath:
+            widget.localSourcePath ?? _localFilePathFromUri(widget.mediaUri),
+        isEncrypted: widget.entry.isEncrypted,
+        capture: () => _captureLiveThumbnailWhenReady(player, controller),
+      ),
+    );
+  }
+
+  Future<Uint8List?> _captureLiveThumbnailWhenReady(
     Player player,
     VideoController controller,
   ) async {
-    if (_didCaptureLiveThumb || !mounted) return;
-    final offlinePath =
-        widget.localSourcePath ?? _localFilePathFromUri(widget.mediaUri);
-    final thumbService = widget.thumbnailService ?? _resolveThumbService();
-    if (thumbService == null) return;
+    if (!mounted) return null;
     try {
-      try {
-        await controller.waitUntilFirstFrameRendered
-            .timeout(const Duration(seconds: 6));
-      } catch (_) {}
-      try {
-        await player.stream.position
-            .firstWhere((pos) => pos > Duration.zero)
-            .timeout(const Duration(seconds: 3));
-      } catch (_) {}
-      await Future<void>.delayed(const Duration(milliseconds: 250));
-      if (!mounted || _didCaptureLiveThumb) return;
-      _didCaptureLiveThumb = true;
-      var shot = await player
+      await controller.waitUntilFirstFrameRendered.timeout(
+        const Duration(seconds: 6),
+      );
+    } catch (_) {}
+    if (!mounted) return null;
+    try {
+      await player.stream.position
+          .firstWhere((pos) => pos > Duration.zero)
+          .timeout(const Duration(seconds: 3));
+    } catch (_) {}
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    if (!mounted) return null;
+    var shot = await player
+        .screenshot(format: 'image/jpeg')
+        .timeout(const Duration(seconds: 4));
+    if ((shot == null || shot.isEmpty) && mounted) {
+      await Future<void>.delayed(const Duration(milliseconds: 450));
+      if (!mounted) return null;
+      shot = await player
           .screenshot(format: 'image/jpeg')
           .timeout(const Duration(seconds: 4));
       if ((shot == null || shot.isEmpty) && mounted) {
-        await Future<void>.delayed(const Duration(milliseconds: 450));
-        if (!mounted) return;
-        shot = await player
-            .screenshot(format: 'image/jpeg')
-            .timeout(const Duration(seconds: 4));
-        if (shot == null || shot.isEmpty) {
-          shot = await player.screenshot().timeout(const Duration(seconds: 4));
-        }
+        shot = await player.screenshot().timeout(const Duration(seconds: 4));
       }
-      if ((shot == null || shot.isEmpty) && Platform.isAndroid && mounted) {
-        shot = await OfflineThumbnailService.tryExtractNativeVideoThumbnail(
-          widget.mediaUri,
-        );
-      }
-      if ((shot == null || shot.isEmpty) && mounted) {
-        shot = await _captureVideoRepaintBoundary();
-      }
-      if (shot == null || shot.isEmpty || !mounted) return;
-      await thumbService.saveCapturedThumbnail(
-        chatId: widget.chatId,
-        messageId: widget.entry.messageId,
-        offlinePath: offlinePath,
-        isEncrypted: widget.entry.isEncrypted,
-        jpegBytes: shot,
-      );
-    } catch (_) {
-      // Best-effort live thumbnail capture only.
     }
+    if ((shot == null || shot.isEmpty) && Platform.isAndroid && mounted) {
+      shot = await OfflineThumbnailService.tryExtractNativeVideoThumbnail(
+        widget.mediaUri,
+      );
+    }
+    if ((shot == null || shot.isEmpty) && mounted) {
+      shot = await _captureVideoRepaintBoundary();
+    }
+    return mounted ? shot : null;
   }
 
   Future<Uint8List?> _captureVideoRepaintBoundary() async {

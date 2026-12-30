@@ -225,18 +225,23 @@ class CoverCacheService {
     if (picked == null) return null;
 
     String? sourcePath;
-    final dl = await _td.send({
-      '@type': 'downloadFile',
-      'file_id': picked.fileId,
-      'priority': 1,
-      'synchronous': true,
-    }).timeout(_requestTimeout);
+    _td.acquireDownload(picked.fileId);
+    try {
+      final dl = await _td.send({
+        '@type': 'downloadFile',
+        'file_id': picked.fileId,
+        'priority': 1,
+        'synchronous': true,
+      }).timeout(_requestTimeout);
 
-    final local = dl['local'] as Map<String, dynamic>? ?? const {};
-    if (local['is_downloading_completed'] == true) {
-      sourcePath = local['path'] as String?;
-    } else {
-      sourcePath = await _waitForDownload(picked.fileId);
+      final local = dl['local'] as Map<String, dynamic>? ?? const {};
+      if (local['is_downloading_completed'] == true) {
+        sourcePath = local['path'] as String?;
+      } else {
+        sourcePath = await _waitForDownload(picked.fileId);
+      }
+    } finally {
+      _td.releaseDownload(picked.fileId);
     }
 
     if (_disposed ||

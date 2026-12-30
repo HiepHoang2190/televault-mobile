@@ -55,26 +55,28 @@ void main() {
     expect(ui.lastSelectedMessageId, isNull);
   });
 
-  test('openFolderFromSearch and restoreSavedSearch preserve query and scope', () {
+  test('openFolderFromSearch and openSearch preserve query and scope', () {
     final ui = DriveUiProvider();
     ui.setSearchQuery('Naruto');
     ui.setSearchScope(VaultSearchScope.currentFolder);
     ui.selectOnly(7);
 
-    ui.openFolderFromSearch();
+    ui.openFolderFromSearch('/Naruto/', '/', BrowseScope.files);
     expect(ui.isSearching, isFalse);
-    expect(ui.returnSearchQuery, 'Naruto');
-    expect(ui.returnSearchScope, VaultSearchScope.currentFolder);
+    expect(ui.searchQuery, 'Naruto');
+    expect(ui.resultFolder, '/Naruto/');
+    expect(ui.searchScope, VaultSearchScope.currentFolder);
     expect(ui.selectedMessageIds, isEmpty);
 
-    ui.restoreSavedSearch();
+    ui.openSearch();
     expect(ui.searchQuery, 'Naruto');
     expect(ui.searchScope, VaultSearchScope.currentFolder);
-    expect(ui.returnSearchQuery, isNull);
+    expect(ui.searchOrigin, (folder: '/', scope: BrowseScope.files));
 
-    ui.openFolderFromSearch();
+    ui.openFolderFromSearch('/Naruto/', '/', BrowseScope.files);
     ui.setSection(DriveSection.settings);
-    expect(ui.returnSearchQuery, isNull);
+    expect(ui.searchOrigin, isNull);
+    expect(ui.searchQuery, isEmpty);
   });
 
   test('searchFoldersOnly defaults to true, toggles cleanly, and persists across openFolderFromSearch', () {
@@ -85,17 +87,36 @@ void main() {
     expect(ui.searchFoldersOnly, isFalse);
 
     ui.setSearchQuery('Naruto');
-    ui.openFolderFromSearch();
-    expect(ui.returnSearchFoldersOnly, isFalse);
-
-    ui.setSearchFoldersOnly(true);
-    ui.restoreSavedSearch();
+    ui.openFolderFromSearch('/Naruto/', '/', BrowseScope.files);
     expect(ui.searchFoldersOnly, isFalse);
-    expect(ui.returnSearchFoldersOnly, isNull);
+
+    ui.searchOffset = 120;
+    ui.openSearch();
+    expect(ui.searchFoldersOnly, isFalse);
+    expect(ui.searchOffset, 120);
 
     ui.setSearchQuery('One Piece');
-    ui.openFolderFromSearch();
+    expect(ui.searchOffset, 0);
+    ui.openFolderFromSearch('/Naruto/', '/', BrowseScope.files);
     ui.setSection(DriveSection.tags);
-    expect(ui.returnSearchFoldersOnly, isNull);
+    expect(ui.resultFolder, isNull);
+  });
+  test('vault activation discards search and selection in one update', () {
+    final ui = DriveUiProvider()
+      ..setSearchQuery('Naruto')
+      ..openFolderFromSearch('/Manga/', '/', BrowseScope.files)
+      ..openSearch()
+      ..selectOnly(42)
+      ..searchOffset = 260;
+    var updates = 0;
+    ui.addListener(() => updates++);
+    ui.resetForVaultSwitch();
+    expect(updates, 1);
+    expect(ui.searchOpen, isFalse);
+    expect(ui.searchQuery, isEmpty);
+    expect(ui.searchOrigin, isNull);
+    expect(ui.resultFolder, isNull);
+    expect(ui.searchOffset, 0);
+    expect(ui.selectedMessageIds, isEmpty);
   });
 }

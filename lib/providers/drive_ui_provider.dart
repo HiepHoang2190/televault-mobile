@@ -8,6 +8,8 @@ enum VaultViewMode { list, grid }
 
 enum VaultSearchScope { allVault, currentFolder }
 
+enum SearchOrder { relevance, nameAscending, nameDescending }
+
 class DriveUiProvider extends ChangeNotifier {
   DriveSection section = DriveSection.vault;
   VaultViewMode viewMode = VaultViewMode.list;
@@ -18,11 +20,13 @@ class DriveUiProvider extends ChangeNotifier {
   String searchQuery = '';
   VaultSearchScope searchScope = VaultSearchScope.allVault;
   bool searchFoldersOnly = true;
-  String? returnSearchQuery;
-  VaultSearchScope? returnSearchScope;
-  bool? returnSearchFoldersOnly;
-
-  bool get isSearching => searchQuery.trim().isNotEmpty;
+  // The field keeps its draft while the user browses a search hit.
+  bool searchOpen = false;
+  bool get isSearching => searchOpen && searchQuery.trim().isNotEmpty;
+  SearchOrder searchOrder = SearchOrder.relevance;
+  double searchOffset = 0;
+  String? resultFolder;
+  ({String folder, BrowseScope scope})? searchOrigin;
 
   final Set<int> selectedMessageIds = {};
   int? lastSelectedMessageId;
@@ -61,96 +65,95 @@ class DriveUiProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  void clearSelection() {
-    if (selectedMessageIds.isEmpty && lastSelectedMessageId == null) return;
+  void _resetSelection() {
     selectedMessageIds.clear();
     lastSelectedMessageId = null;
+  }
+
+  void clearSelection() {
+    if (selectedMessageIds.isEmpty && lastSelectedMessageId == null) return;
+    _resetSelection();
     notifyListeners();
   }
 
   void setSection(DriveSection value) {
-    final resetScope =
-        value != DriveSection.vault && searchScope != VaultSearchScope.allVault;
-    final clearReturn = value != DriveSection.vault && returnSearchQuery != null;
-    if (section == value && !resetScope && !clearReturn) return;
+    if (section == value) return;
     section = value;
-    if (value != DriveSection.vault) {
-      searchScope = VaultSearchScope.allVault;
-      returnSearchQuery = null;
-      returnSearchScope = null;
-      returnSearchFoldersOnly = null;
-    }
+    _resetSearch();
+    searchScope = VaultSearchScope.allVault;
+    notifyListeners();
+  }
+
+  void openSearch() {
+    if (searchOpen) return;
+    searchOpen = true;
+    _resetSelection();
     notifyListeners();
   }
 
   void setSearchQuery(String value) {
-    final clearReturn = value.trim().isNotEmpty && returnSearchQuery != null;
-    if (searchQuery == value && !clearReturn) return;
+    if (searchQuery == value && searchOpen) return;
+    if (searchQuery != value) searchOffset = 0;
     searchQuery = value;
-    if (clearReturn) {
-      returnSearchQuery = null;
-      returnSearchScope = null;
-      returnSearchFoldersOnly = null;
-    }
+    searchOpen = true;
+    _resetSelection();
+    notifyListeners();
+  }
+
+  void _resetSearch() {
+    searchQuery = '';
+    searchOpen = false;
+    searchOffset = 0;
+    resultFolder = null;
+    searchOrigin = null;
+  }
+
+  void resetForVaultSwitch() {
+    section = DriveSection.vault;
+    searchScope = VaultSearchScope.allVault;
+    _resetSearch();
+    _resetSelection();
     notifyListeners();
   }
 
   void clearSearch() {
-    if (searchQuery.isEmpty) return;
-    searchQuery = '';
+    if (!searchOpen && searchQuery.isEmpty) return;
+    _resetSearch();
     notifyListeners();
   }
 
-  void openFolderFromSearch() {
-    final trimmed = searchQuery.trim();
-    if (trimmed.isNotEmpty) {
-      returnSearchQuery = trimmed;
-      returnSearchScope = searchScope;
-      returnSearchFoldersOnly = searchFoldersOnly;
-    }
-    searchQuery = '';
-    selectedMessageIds.clear();
-    lastSelectedMessageId = null;
-    section = DriveSection.vault;
+  void closeSearch() {
+    searchOpen = false;
+    resultFolder = null;
+    searchOrigin = null;
+    _resetSelection();
     notifyListeners();
   }
 
-  void restoreSavedSearch() {
-    final saved = returnSearchQuery;
-    if (saved == null || saved.isEmpty) return;
-    searchQuery = saved;
-    searchScope = returnSearchScope ?? VaultSearchScope.allVault;
-    searchFoldersOnly = returnSearchFoldersOnly ?? true;
-    returnSearchQuery = null;
-    returnSearchScope = null;
-    returnSearchFoldersOnly = null;
-    selectedMessageIds.clear();
-    lastSelectedMessageId = null;
+  void openFolderFromSearch(String path, String origin, BrowseScope scope) {
+    searchOrigin ??= (folder: origin, scope: scope);
+    resultFolder = path;
+    searchOpen = false;
+    _resetSelection();
     notifyListeners();
   }
 
-  void clearReturnSearch() {
-    if (returnSearchQuery == null &&
-        returnSearchScope == null &&
-        returnSearchFoldersOnly == null) {
-      return;
-    }
-    returnSearchQuery = null;
-    returnSearchScope = null;
-    returnSearchFoldersOnly = null;
+  void setSearchOrder(SearchOrder value) {
+    if (searchOrder == value) return;
+    searchOrder = value;
+    searchOffset = 0;
     notifyListeners();
   }
 
   void setSearchFoldersOnly(bool value) {
     if (searchFoldersOnly == value) return;
     searchFoldersOnly = value;
+    _resetSelection();
+    searchOffset = 0;
     notifyListeners();
   }
 
-  void toggleSearchFoldersOnly() {
-    searchFoldersOnly = !searchFoldersOnly;
-    notifyListeners();
-  }
+  void toggleSearchFoldersOnly() => setSearchFoldersOnly(!searchFoldersOnly);
 
   void setSearchScope(VaultSearchScope value) {
     if (searchScope == value) return;
@@ -167,13 +170,13 @@ class DriveUiProvider extends ChangeNotifier {
 
   void setViewMode(VaultViewMode value) {
     if (viewMode == value) return;
+    searchOffset = 0;
     viewMode = value;
     notifyListeners();
   }
 
   void toggleViewMode() {
-    viewMode = viewMode == VaultViewMode.list ? VaultViewMode.grid : VaultViewMode.list;
-    notifyListeners();
+    setViewMode(viewMode == VaultViewMode.list ? VaultViewMode.grid : VaultViewMode.list);
   }
 
   void setSort(VaultSortField field) {
