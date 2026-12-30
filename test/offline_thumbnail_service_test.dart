@@ -784,4 +784,28 @@ void main() {
       expect(capturedMaxSide, 384);
     },
   );
+
+  test(
+    'fails closed without unhandled error when key storage throws during initial sync',
+    () async {
+      final failingStorage = AppSecureStorage(
+        supportDirectory: () async =>
+            throw PlatformException(code: 'read_error', message: 'unavailable'),
+        useFileStore: false,
+      );
+      final ks = TvencKeyService(
+        storage: failingStorage,
+        accountKeyScope: 'fail_sync',
+      );
+      final svc = OfflineThumbnailService(
+        thumbRootDir: thumbDir.path,
+        keyService: ks,
+      );
+      addTearDown(svc.dispose);
+      addTearDown(ks.dispose);
+
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(svc.isVaultUnlocked, isFalse);
+    },
+  );
 }

@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -57,7 +58,11 @@ final class AppSecureStorage {
     if (_useFileStore) {
       return _readFile(key);
     }
-    return _secureStorage.read(key: key);
+    try {
+      return await _secureStorage.read(key: key);
+    } on MissingPluginException {
+      return null;
+    }
   }
 
   Future<void> write(String key, String value) async {
@@ -92,6 +97,8 @@ final class AppSecureStorage {
       if (!file.existsSync()) return null;
       final raw = (await file.readAsString()).trim();
       return raw.isEmpty ? null : raw;
+    } on MissingPluginException {
+      return null;
     } catch (e, st) {
       if (kDebugMode) {
         debugPrint('AppSecureStorage read failed ($key): $e\n$st');

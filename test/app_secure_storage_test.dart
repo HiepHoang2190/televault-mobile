@@ -1,11 +1,13 @@
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:televault/services/app_secure_storage.dart';
 
 class _FakeFlutterSecureStorage extends Fake implements FlutterSecureStorage {
   final Map<String, String> values = <String, String>{};
+  Object? readError;
 
   @override
   Future<String?> read({
@@ -16,8 +18,10 @@ class _FakeFlutterSecureStorage extends Fake implements FlutterSecureStorage {
     WebOptions? webOptions,
     MacOsOptions? mOptions,
     WindowsOptions? wOptions,
-  }) async =>
-      values[key];
+  }) async {
+    if (readError != null) throw readError!;
+    return values[key];
+  }
 
   @override
   Future<void> write({
@@ -166,6 +170,25 @@ void main() {
       await storage.delete('k1');
       expect(fake.values.containsKey('k1'), isFalse);
       expect(await storage.read('k1'), isNull);
+    });
+
+    test('returns null on MissingPluginException from FlutterSecureStorage', () async {
+      final fake = _FakeFlutterSecureStorage()
+        ..readError = MissingPluginException('No implementation found');
+      final storage = AppSecureStorage(secureStorage: fake);
+
+      expect(await storage.read('k1'), isNull);
+    });
+
+    test('rethrows PlatformException from FlutterSecureStorage for recovery', () async {
+      final fake = _FakeFlutterSecureStorage()
+        ..readError = PlatformException(code: 'decrypt_failed', message: 'bad padding');
+      final storage = AppSecureStorage(secureStorage: fake);
+
+      expect(
+        () => storage.read('k1'),
+        throwsA(isA<PlatformException>()),
+      );
     });
   });
 }

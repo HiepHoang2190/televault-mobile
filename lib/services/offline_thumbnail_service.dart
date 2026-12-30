@@ -97,7 +97,14 @@ class OfflineThumbnailService extends ChangeNotifier {
 
   Future<void> _syncUnlockState() async {
     final revision = _keyService.sessionRevision.value;
-    final unlocked = !_keyService.isDeviceLocked && await _keyService.isUnlocked();
+    bool unlocked = false;
+    if (!_keyService.isDeviceLocked) {
+      try {
+        unlocked = await _keyService.isUnlocked();
+      } catch (_) {
+        unlocked = false;
+      }
+    }
     if (_disposed || revision != _keyService.sessionRevision.value) return;
     final changed = unlocked != _isVaultUnlocked;
     _isVaultUnlocked = unlocked;
